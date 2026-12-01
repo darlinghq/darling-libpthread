@@ -833,7 +833,11 @@ _pthread_cond_wait(pthread_cond_t *cond, pthread_mutex_t *mutex,
 		}
 	}
 
-	if (!ulock && cond->busy != NULL && cond->busy != mutex) {
+	// A waiter that is the last to leave clears busy while this thread is here, so
+	// it is read once: a clear between a NULL test and the comparison with the
+	// mutex would be taken for a wait with a different mutex.
+	pthread_mutex_t *busy = os_atomic_load(&cond->busy, relaxed);
+	if (!ulock && busy != NULL && busy != mutex) {
 		// TODO: PTHREAD_STRICT candidate
 		return EINVAL;
 	}
