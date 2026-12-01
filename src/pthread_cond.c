@@ -612,7 +612,7 @@ _pthread_psynch_cond_wait(pthread_cond_t *cond,
 		newval64 |= nlval;
 	} while (!os_atomic_cmpxchg(c_lsseqaddr, oldval64, newval64, seq_cst));
 
-	cond->busy = mutex;
+	os_atomic_store(&cond->busy, mutex, relaxed);
 
 	int res = _pthread_mutex_droplock(mutex, &flags, &npmtx, &mtxgen, &mtxugen);
 
@@ -833,7 +833,8 @@ _pthread_cond_wait(pthread_cond_t *cond, pthread_mutex_t *mutex,
 		}
 	}
 
-	// A waiter that is the last to leave clears busy while this thread is here, so
+	// A waiter or a signaller that brings L level with S clears busy
+	// (_pthread_cond_updateval) while this thread is here, holding no mutex, so
 	// it is read once: a clear between a NULL test and the comparison with the
 	// mutex would be taken for a wait with a different mutex.
 	pthread_mutex_t *busy = os_atomic_load(&cond->busy, relaxed);
@@ -899,7 +900,7 @@ _pthread_psynch_cond_cleanup(void *arg)
 	}
 // 4597450: end
 
-	mutex = cond->busy;
+	mutex = os_atomic_load(&cond->busy, relaxed);
 
 	// add unlock ref to show one less waiter
 	_pthread_cond_updateval(cond, mutex, thread->cancel_error, 0);
@@ -982,7 +983,7 @@ _pthread_cond_updateval(pthread_cond_t *cond, pthread_mutex_t *mutex,
 	if (diffgen > 0) {
 		// if L == S, then reset associated mutex
 		if ((nsval & PTHRW_COUNT_MASK) == (lcntval & PTHRW_COUNT_MASK)) {
-			cond->busy = NULL;
+			os_atomic_store(&cond->busy, NULL, relaxed);
 		}
 	}
 
