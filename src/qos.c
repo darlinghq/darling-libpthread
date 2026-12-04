@@ -515,11 +515,16 @@ _pthread_workqueue_parallelism_for_priority(int qos, unsigned long flags)
 		if (rc != EINVAL) {
 			PTHREAD_INTERNAL_CRASH(rc, "qos_max_parallelism failed");
 		}
+#if defined(__ppc__)
+		// the ppc comm page has only the number of configured processors
+		return *(uint8_t *)_COMM_PAGE_NCPUS;
+#else
 		if (flags & _PTHREAD_QOS_PARALLELISM_COUNT_LOGICAL) {
 			return *(uint8_t *)_COMM_PAGE_LOGICAL_CPUS;
 		} else {
 			return *(uint8_t *)_COMM_PAGE_PHYSICAL_CPUS;
 		}
+#endif
 	}
 	return (uint16_t)rc;
 }

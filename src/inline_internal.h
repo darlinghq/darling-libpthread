@@ -107,9 +107,9 @@ _pthread_lock_init(os_unfair_lock_t lock)
 	*lock = _PTHREAD_LOCK_INITIALIZER;
 }
 
-OS_OVERLOADABLE OS_ALWAYS_INLINE
+OS_ALWAYS_INLINE
 static inline void
-_pthread_lock_lock(os_unfair_lock_t lock)
+_pthread_lock_lock1(os_unfair_lock_t lock)
 {
 #if OS_UNFAIR_LOCK_INLINE
 	os_unfair_lock_lock_with_options_inline(lock, _PTHREAD_LOCK_OPTIONS);
@@ -118,9 +118,9 @@ _pthread_lock_lock(os_unfair_lock_t lock)
 #endif
 }
 
-OS_OVERLOADABLE OS_ALWAYS_INLINE
+OS_ALWAYS_INLINE
 static inline void
-_pthread_lock_lock(os_unfair_lock_t lock, mach_port_t mts)
+_pthread_lock_lock2(os_unfair_lock_t lock, mach_port_t mts)
 {
 #if OS_UNFAIR_LOCK_INLINE
 	os_unfair_lock_lock_no_tsd_inline(lock, _PTHREAD_LOCK_OPTIONS, mts);
@@ -129,9 +129,9 @@ _pthread_lock_lock(os_unfair_lock_t lock, mach_port_t mts)
 #endif
 }
 
-OS_OVERLOADABLE OS_ALWAYS_INLINE
+OS_ALWAYS_INLINE
 static inline void
-_pthread_lock_unlock(os_unfair_lock_t lock)
+_pthread_lock_unlock1(os_unfair_lock_t lock)
 {
 #if OS_UNFAIR_LOCK_INLINE
 	os_unfair_lock_unlock_inline(lock);
@@ -140,9 +140,9 @@ _pthread_lock_unlock(os_unfair_lock_t lock)
 #endif
 }
 
-OS_OVERLOADABLE OS_ALWAYS_INLINE
+OS_ALWAYS_INLINE
 static inline void
-_pthread_lock_unlock(os_unfair_lock_t lock, mach_port_t mts)
+_pthread_lock_unlock2(os_unfair_lock_t lock, mach_port_t mts)
 {
 #if OS_UNFAIR_LOCK_INLINE
 	os_unfair_lock_unlock_no_tsd_inline(lock, mts);
@@ -150,6 +150,14 @@ _pthread_lock_unlock(os_unfair_lock_t lock, mach_port_t mts)
 	os_unfair_lock_unlock_no_tsd(lock, mts);
 #endif
 }
+
+/*
+ * The lock functions take the lock, or the lock and the mach thread port. They are selected by the number of
+ * arguments with macros rather than by overloading, which only clang provides.
+ */
+#define _PTHREAD_LOCK_SELECT(_1, _2, name, ...) name
+#define _pthread_lock_lock(...) _PTHREAD_LOCK_SELECT(__VA_ARGS__, _pthread_lock_lock2, _pthread_lock_lock1)(__VA_ARGS__)
+#define _pthread_lock_unlock(...) _PTHREAD_LOCK_SELECT(__VA_ARGS__, _pthread_lock_unlock2, _pthread_lock_unlock1)(__VA_ARGS__)
 
 #pragma mark pthread accessors
 

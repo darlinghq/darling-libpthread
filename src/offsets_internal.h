@@ -27,6 +27,9 @@
 #if defined(__i386__)
 #define _PTHREAD_STRUCT_DIRECT_STACKADDR_OFFSET   140
 #define _PTHREAD_STRUCT_DIRECT_STACKBOTTOM_OFFSET 144
+#elif defined(__ppc__)
+#define _PTHREAD_STRUCT_DIRECT_STACKADDR_OFFSET   144
+#define _PTHREAD_STRUCT_DIRECT_STACKBOTTOM_OFFSET 148
 #elif __LP64__
 #define _PTHREAD_STRUCT_DIRECT_STACKADDR_OFFSET   -48
 #define _PTHREAD_STRUCT_DIRECT_STACKBOTTOM_OFFSET -40
@@ -47,7 +50,7 @@
 
 check_forward_offset(tsd, _PTHREAD_STRUCT_DIRECT_TSD_OFFSET);
 check_backward_offset(thread_id, _PTHREAD_STRUCT_DIRECT_THREADID_OFFSET);
-#if defined(__i386__)
+#if defined(__i386__) || defined(__ppc__)
 check_forward_offset(stackaddr, _PTHREAD_STRUCT_DIRECT_STACKADDR_OFFSET);
 check_forward_offset(stackbottom, _PTHREAD_STRUCT_DIRECT_STACKBOTTOM_OFFSET);
 #else

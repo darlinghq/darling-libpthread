@@ -106,6 +106,26 @@ Lend:
 
 #endif
 
+#elif defined(__ppc__)
+
+#ifndef VARIANT_DYLD
+
+	// The kernel enters a new thread here with the C arguments of _pthread_start() in r3-r8 (the Mac OS X 10.5
+	// convention, as the ppc ABI passes them), so it is a plain call.
+	.text
+	.align 2
+	.globl _thread_start
+_thread_start:
+	b	__pthread_start
+
+	// Workqueue threads are not supported on ppc (no workqueue kernel interface): never entered.
+	.align 2
+	.globl _start_wqthread
+_start_wqthread:
+	trap
+
+#endif
+
 #elif defined(__i386__)
 
 #include <mach/i386/syscall_sw.h>

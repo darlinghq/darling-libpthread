@@ -62,7 +62,11 @@ if (BUILD_TARGET_32BIT)
 	set(pthread_link_flags "-Wl,-alias_list,${CMAKE_CURRENT_SOURCE_DIR}/../xcodescripts/pthread-i386.aliases")
 endif (BUILD_TARGET_32BIT)
 
-add_circular(system_pthread FAT
+# The ppc slice (opt-in, see cmake/darling_ppc.cmake) has the same sources
+add_circular(system_pthread FAT PPC PPC_STRICT
+	PPC_SIBLINGS system_kernel system_c system_malloc platform system_dyld compiler_rt
+	# the pre-UNIX2003 names (what programs of the 10.4 deployment target and the libstdc++ of the slice bind to)
+	PPC_LINK_OPTIONS -alias_list ${CMAKE_CURRENT_SOURCE_DIR}/ppc-aliases.txt
 	LINK_FLAGS "${pthread_link_flags}"
 	SOURCES
 		${pthread_sources}

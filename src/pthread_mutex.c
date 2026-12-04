@@ -187,8 +187,9 @@ typedef union mutex_seq {
 _Static_assert(sizeof(mutex_seq) == 2 * sizeof(uint32_t),
 		"Incorrect mutex_seq size");
 
-#if !__LITTLE_ENDIAN__
-#error MUTEX_GETSEQ_ADDR assumes little endian layout of 2 32-bit sequence words
+/* As for the rwlock, the words are only accessed through the union: a big endian layout (ppc) works as well */
+#if !__LITTLE_ENDIAN__ && !defined(__ppc__)
+#error MUTEX_GETSEQ_ADDR assumes little or ppc big endian layout of 2 32-bit sequence words
 #endif
 
 OS_ALWAYS_INLINE

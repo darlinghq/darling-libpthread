@@ -67,8 +67,13 @@ typedef union {
 	};
 } pthread_ulock_cond_state_u;
 
+#if __BIG_ENDIAN__
+#define _PTHREAD_COND_WAITERS_INC \
+		(1ull << ((sizeof(uint64_t) - offsetof(pthread_ulock_cond_state_u, waiters) - sizeof(uint16_t)) * CHAR_BIT))
+#else
 #define _PTHREAD_COND_WAITERS_INC \
 		(1ull << (offsetof(pthread_ulock_cond_state_u, waiters) * CHAR_BIT))
+#endif
 
 OS_ALWAYS_INLINE
 static inline void
@@ -78,16 +83,30 @@ COND_GETSEQ_ADDR(pthread_cond_t *cond,
 		volatile uint32_t **c_useqcnt,
 		volatile uint32_t **c_sseqcnt)
 {
+	// The L and S words are also accessed as one 64-bit value, S in the high half: on a big endian
+	// machine the high half is the word at the lower address.
 	if (cond->misalign) {
+#if __BIG_ENDIAN__
+		*c_lseqcnt = &cond->c_seq[2];
+		*c_sseqcnt = &cond->c_seq[1];
+		*c_lsseqaddr = (volatile uint64_t *)&cond->c_seq[1];
+#else
 		*c_lseqcnt = &cond->c_seq[1];
 		*c_sseqcnt = &cond->c_seq[2];
+		*c_lsseqaddr = (volatile uint64_t *)&cond->c_seq[1];
+#endif
 		*c_useqcnt = &cond->c_seq[0];
 	} else {
+#if __BIG_ENDIAN__
+		*c_lseqcnt = &cond->c_seq[1];
+		*c_sseqcnt = &cond->c_seq[0];
+#else
 		*c_lseqcnt = &cond->c_seq[0];
 		*c_sseqcnt = &cond->c_seq[1];
+#endif
 		*c_useqcnt = &cond->c_seq[2];
+		*c_lsseqaddr = (volatile uint64_t *)&cond->c_seq[0];
 	}
-	*c_lsseqaddr = (volatile uint64_t *)*c_lseqcnt;
 }
 
 OS_ALWAYS_INLINE
