@@ -130,8 +130,12 @@ typedef enum rwlock_seqfields {
 #define RWLOCK_DEBUG_SEQ(m, rwlock, oldseq, newseq, updateval, f)
 #endif
 
-#if !__LITTLE_ENDIAN__
-#error RWLOCK_GETSEQ_ADDR assumes little endian layout of sequence words
+/*
+ * The sequence words are only ever accessed through this union, and the kernel gets them as separate
+ * 32-bit values, so a big endian layout (ppc) works as well.
+ */
+#if !__LITTLE_ENDIAN__ && !defined(__ppc__)
+#error RWLOCK_GETSEQ_ADDR assumes little or ppc big endian layout of sequence words
 #endif
 
 OS_ALWAYS_INLINE

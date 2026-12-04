@@ -188,7 +188,7 @@ static pthread_workqueue_function_kevent_t __libdispatch_keventfunction = &__pth
 static pthread_workqueue_function_workloop_t __libdispatch_workloopfunction = &__pthread_invalid_workloopfunction;
 static int __pthread_supported_features; // supported feature set
 
-#if defined(__i386__) || defined(__x86_64__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__ppc__)
 static mach_vm_address_t __pthread_stack_hint = 0xB0000000;
 #elif defined(__arm__) || defined(__arm64__)
 static mach_vm_address_t __pthread_stack_hint = 0x30000000;
@@ -2194,6 +2194,15 @@ typedef uintptr_t frame_data_addr_t;
 
 struct frame_data {
 	frame_data_addr_t frame_addr_next;
+	frame_data_addr_t ret_addr;
+};
+#elif defined(__ppc__)
+// The linkage area of a ppc frame: the back chain, the saved condition register, and the saved link register
+typedef uintptr_t frame_data_addr_t;
+
+struct frame_data {
+	frame_data_addr_t frame_addr_next;
+	frame_data_addr_t saved_cr;
 	frame_data_addr_t ret_addr;
 };
 #else

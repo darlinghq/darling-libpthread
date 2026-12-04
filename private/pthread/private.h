@@ -111,6 +111,10 @@ int pthread_self_is_exiting_np(void);
 #ifdef __LP64__
 #define _PTHREAD_STRUCT_DIRECT_THREADID_OFFSET   -8
 #define _PTHREAD_STRUCT_DIRECT_TSD_OFFSET       224
+#elif defined(__ppc__)
+/* 32-bit, but uint64_t is 8-byte aligned (not 4 as on i386), which moves the thread id and the stack fields */
+#define _PTHREAD_STRUCT_DIRECT_THREADID_OFFSET  -8
+#define _PTHREAD_STRUCT_DIRECT_TSD_OFFSET       176
 #else
 #define _PTHREAD_STRUCT_DIRECT_THREADID_OFFSET  -16
 #define _PTHREAD_STRUCT_DIRECT_TSD_OFFSET       176
@@ -148,7 +152,7 @@ _pthread_threadid_self_np_direct(void)
 __header_always_inline __pure2 pthread_t
 _pthread_self_direct(void)
 {
-#if TARGET_OS_SIMULATOR || defined(__i386__) || defined(__x86_64__)
+#if TARGET_OS_SIMULATOR || defined(__i386__) || defined(__x86_64__) || defined(__ppc__)
 	return (pthread_t)_pthread_getspecific_direct(_PTHREAD_TSD_SLOT_PTHREAD_SELF);
 #elif defined(__arm__) || defined(__arm64__)
 	uintptr_t tsd_base = (uintptr_t)_os_tsd_get_base();
