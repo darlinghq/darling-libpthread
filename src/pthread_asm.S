@@ -179,7 +179,12 @@ ____chkstk_darwin: // %eax == alloca size
 	leal   0xc(%esp), %ecx
 
 	// validate that the frame pointer is on our stack (no alt stack)
+#if defined(DARLING)
+	// DARLING: the i386 Darwin TSD is reached through %fs (sys_thread_set_tsd_base); %gs belongs to the host.
+	movl   %fs:0x0, %edx    // pthread_self()
+#else
 	movl   %gs:0x0, %edx    // pthread_self()
+#endif
 	cmpl   %ecx, _PTHREAD_STRUCT_DIRECT_STACKADDR_OFFSET(%edx)
 	jb     Lprobe
 	movl   _PTHREAD_STRUCT_DIRECT_STACKBOTTOM_OFFSET(%edx), %edx
@@ -199,7 +204,11 @@ ____chkstk_darwin: // %eax == alloca size
 Lcrash:
 	// POSIX mandates that stack overflow crashes with SIGSEGV
 	// so load an address in the guard page and dereference it
+#if defined(DARLING)
+	movl   %fs:0x0, %ecx    // pthread_self()
+#else
 	movl   %gs:0x0, %ecx    // pthread_self()
+#endif
 	movl   _PTHREAD_STRUCT_DIRECT_STACKBOTTOM_OFFSET(%ecx), %ecx
 	testl  %ecx, -4(%ecx)
 	// if main_thread caused stack growth with setrlimit()
