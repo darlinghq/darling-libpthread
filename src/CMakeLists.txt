@@ -84,4 +84,8 @@ add_darling_static_library(pthread_static SOURCES ${pthread_common_sources})
 SET_TARGET_PROPERTIES(pthread_static PROPERTIES COMPILE_FLAGS "-DVARIANT_DYLD=1 -DVARIANT_STATIC=1")
 make_fat(pthread_static)
 add_dependencies(pthread_static ranlib ${APPLE_TARGET_TRIPLET_PRIMARY}-ar)
+if (DARLING_PPC)
+	darling_ppc_static_library(pthread_static SOURCES ${pthread_common_sources}
+		DEFINITIONS -DVARIANT_DYLD=1 -DVARIANT_STATIC=1)
+endif ()
 
