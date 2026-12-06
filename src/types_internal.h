@@ -191,7 +191,24 @@ pthread_assert_type_alias(pthread_once, sig, __sig);
 // change on a regular basis (notify, lock_count).
 #define _PTHREAD_MTX_OPT_FIXED_MASK         0x27ff
 
+// The options are also read as a number (mtxopts.value): by the masks below and by the psynch calls, which take
+// it as their flags. The fields are declared in the opposite order on big endian, where the compiler allocates
+// bit-fields from the most significant bit, so that each field keeps its bits.
 struct pthread_mutex_options_s {
+#if __BIG_ENDIAN__
+	uint32_t
+		lock_count:16,
+		unused:1,
+		ulock:1,
+		mutex:1,
+		notify:1,
+		misalign:1,
+		hold:2,
+		policy:3,
+		pshared:2,
+		type:2,
+		protocol:2;
+#else
 	uint32_t
 		protocol:2,
 		type:2,
@@ -204,6 +221,7 @@ struct pthread_mutex_options_s {
 		ulock:1,
 		unused:1,
 		lock_count:16;
+#endif
 };
 
 #define _PTHREAD_MUTEX_ULOCK_OWNER_MASK 0xfffffffcu
