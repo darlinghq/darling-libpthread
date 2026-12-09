@@ -118,6 +118,11 @@ _pthread_ulock_cond_state(pthread_cond_t *cond)
 
 #ifndef BUILDING_VARIANT /* [ */
 
+struct pthread_cond_cancel_ctx_s {
+	pthread_cond_t *cond;
+	pthread_mutex_t *mutex;
+};
+
 static void _pthread_psynch_cond_cleanup(void *arg);
 static void _pthread_cond_updateval(pthread_cond_t *cond, pthread_mutex_t *mutex,
 		int error, uint32_t updateval);
@@ -651,7 +656,11 @@ _pthread_psynch_cond_wait(pthread_cond_t *cond,
 
 	// SUSv3 requires pthread_cond_wait to be a cancellation point
 	if (conforming == PTHREAD_CONFORM_UNIX03_CANCELABLE) {
-		pthread_cleanup_push(_pthread_psynch_cond_cleanup, (void *)cond);
+		struct pthread_cond_cancel_ctx_s ctx = {
+			.cond = cond,
+			.mutex = mutex,
+		};
+		pthread_cleanup_push(_pthread_psynch_cond_cleanup, &ctx);
 		updateval = __psynch_cvwait(cond, cvlsgen, ucntval, (pthread_mutex_t *)npmtx, mugen, flags, (int64_t)(then->tv_sec), (int32_t)(then->tv_nsec));
 		pthread_testcancel();
 		pthread_cleanup_pop(0);
@@ -688,11 +697,6 @@ _pthread_psynch_cond_wait(pthread_cond_t *cond,
 	return res;
 }
 
-struct pthread_ulock_cond_cancel_ctx_s {
-	pthread_cond_t *cond;
-	pthread_mutex_t *mutex;
-};
-
 static int
 _pthread_ulock_cond_wait(pthread_cond_t *cond, pthread_mutex_t *mutex,
 		const struct timespec *then, pthread_conformance_t conforming)
@@ -726,7 +730,7 @@ _pthread_ulock_cond_wait(pthread_cond_t *cond, pthread_mutex_t *mutex,
 	do {
 		const uint32_t wait_op = UL_COMPARE_AND_WAIT | ULF_NO_ERRNO;
 		if (cancelable) {
-			struct pthread_ulock_cond_cancel_ctx_s ctx = {
+			struct pthread_cond_cancel_ctx_s ctx = {
 				.cond = cond,
 				.mutex = mutex,
 			};
@@ -890,7 +894,7 @@ _pthread_cond_wait(pthread_cond_t *cond, pthread_mutex_t *mutex,
 static void
 _pthread_ulock_cond_cleanup(void *arg)
 {
-	struct pthread_ulock_cond_cancel_ctx_s *ctx = arg;
+	struct pthread_cond_cancel_ctx_s *ctx = arg;
 	pthread_ulock_cond_state_u *state = _pthread_ulock_cond_state(ctx->cond);
 
 	(void)_pthread_ulock_cond_wait_complete(state, ctx->mutex, 0);
@@ -909,9 +913,10 @@ _pthread_ulock_cond_cleanup(void *arg)
 static void
 _pthread_psynch_cond_cleanup(void *arg)
 {
-	pthread_cond_t *cond = (pthread_cond_t *)arg;
+	struct pthread_cond_cancel_ctx_s *ctx = arg;
+	pthread_cond_t *cond = ctx->cond;
+	pthread_mutex_t *mutex = ctx->mutex;
 	pthread_t thread = pthread_self();
-	pthread_mutex_t *mutex;
 
 // 4597450: begin
 	if (!thread->canceled) {
@@ -919,17 +924,15 @@ _pthread_psynch_cond_cleanup(void *arg)
 	}
 // 4597450: end
 
-	mutex = os_atomic_load(&cond->busy, relaxed);
-
+	// The mutex comes from the waiter, not cond->busy: a signaller or waiter
+	// bringing L level with S may clear busy while this waiter is still in.
 	// add unlock ref to show one less waiter
 	_pthread_cond_updateval(cond, mutex, thread->cancel_error, 0);
 
 	/*
 	** Can't do anything if this fails -- we're on the way out
 	*/
-	if (mutex != NULL) {
-		(void)pthread_mutex_lock(mutex);
-	}
+	(void)pthread_mutex_lock(mutex);
 }
 
 static void
