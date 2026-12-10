@@ -1992,6 +1992,11 @@ __pthread_init(const struct _libpthread_functions *pthread_funcs,
 	// this needs to be done early so that pthread_self() works in TSAN
 	_pthread_init_signature(thread);
 
+#ifdef DARLING
+	// Only enable lanes once libsystem_kernel can rely on our exit hook.
+	__bsdthread_ctl(BSDTHREAD_CTL_DARLING_RPC_RING_ENABLE, 0, 0, 0);
+#endif
+
 	//
 	// Get host information
 	//
