@@ -132,6 +132,10 @@ __API_AVAILABLE(macos(10.10), ios(8.0))
 int
 _pthread_workqueue_addthreads(int numthreads, pthread_priority_t priority);
 
+__API_AVAILABLE(macos(12.0), ios(15.0), tvos(15.0), watchos(8.0))
+int
+_pthread_workqueue_add_cooperativethreads(int numthreads, pthread_priority_t priority);
+
 // Should this thread return to the kernel?
 __API_AVAILABLE(macos(10.13), ios(11.0), tvos(11.0), watchos(4.0))
 bool

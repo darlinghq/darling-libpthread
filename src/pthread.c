@@ -2431,11 +2431,15 @@ _pthread_wqthread(pthread_t self, mach_port_t kport, void *stacklowaddr,
 		(*__libdispatch_keventfunction)(&self->arg, &self->wq_nevents);
 		__workq_kernreturn(WQOPS_THREAD_KEVENT_RETURN, self->arg, self->wq_nevents, 0);
 	} else {
+		pthread_priority_t worker_priority = pp;
+		if (flags & WQ_FLAG_THREAD_COOPERATIVE) {
+			worker_priority |= _PTHREAD_PRIORITY_COOPERATIVE_FLAG;
+		}
 		self->fun = (void *(*)(void*))__libdispatch_workerfunction;
-		self->arg = (void *)(uintptr_t)pp;
+		self->arg = (void *)(uintptr_t)worker_priority;
 		self->wq_nevents = 0;
 		if (os_likely(__workq_newapi)) {
-			(*__libdispatch_workerfunction)(pp);
+			(*__libdispatch_workerfunction)(worker_priority);
 		} else {
 			_pthread_wqthread_legacy_worker_wrap(pp);
 		}
@@ -2651,6 +2655,20 @@ _pthread_workqueue_addthreads(int numthreads, pthread_priority_t priority)
 		res = errno;
 	}
 	return res;
+}
+
+int
+_pthread_workqueue_add_cooperativethreads(int numthreads, pthread_priority_t priority)
+{
+	if (__libdispatch_workerfunction == NULL) {
+		return EPERM;
+	}
+	if (!__workq_newapi) {
+		return ENOTSUP;
+	}
+
+	int result = __workq_kernreturn(WQOPS_QUEUE_REQTHREADS2, NULL, numthreads, (int)priority);
+	return result == -1 ? errno : result;
 }
 
 int
