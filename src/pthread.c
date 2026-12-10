@@ -58,7 +58,6 @@
 #include <mach/mach_init.h>
 #include <mach/mach_vm.h>
 #include <mach/mach_sync_ipc.h>
-#include <pthread/workgroup_private.h>
 #include <sys/time.h>
 #include <sys/resource.h>
 #include <sys/sysctl.h>
@@ -159,7 +158,6 @@ uint64_t _pthread_debugstart;
 // Global static variables
 //
 static bool __workq_newapi;
-static const struct pthread_workgroup_functions_s *workgroup_functions;
 static uint8_t default_priority;
 #if !VARIANT_DYLD
 static uint8_t max_priority;
@@ -1527,29 +1525,6 @@ pthread_create_suspended_np(pthread_t *thread, const pthread_attr_t *attr,
 }
 
 int
-pthread_create_with_workgroup_np(pthread_t *thread, struct os_workgroup_s *workgroup,
-		const pthread_attr_t *attr, void *(*start_routine)(void *), void *arg)
-{
-	if (workgroup_functions == NULL) {
-		PTHREAD_CLIENT_CRASH(0, "workgroup functions not installed");
-	}
-
-	return workgroup_functions->pwgf_create_with_workgroup(thread, workgroup,
-			attr, start_routine, arg);
-}
-
-void
-pthread_install_workgroup_functions_np(const struct pthread_workgroup_functions_s *functions)
-{
-	if (workgroup_functions != NULL) {
-		PTHREAD_CLIENT_CRASH((uintptr_t)workgroup_functions,
-				"workgroup functions already installed");
-	}
-
-	workgroup_functions = functions;
-}
-
-int
 pthread_detach(pthread_t thread)
 {
 	int res = 0;
@@ -2456,11 +2431,15 @@ _pthread_wqthread(pthread_t self, mach_port_t kport, void *stacklowaddr,
 		(*__libdispatch_keventfunction)(&self->arg, &self->wq_nevents);
 		__workq_kernreturn(WQOPS_THREAD_KEVENT_RETURN, self->arg, self->wq_nevents, 0);
 	} else {
+		pthread_priority_t worker_priority = pp;
+		if (flags & WQ_FLAG_THREAD_COOPERATIVE) {
+			worker_priority |= _PTHREAD_PRIORITY_COOPERATIVE_FLAG;
+		}
 		self->fun = (void *(*)(void*))__libdispatch_workerfunction;
-		self->arg = (void *)(uintptr_t)pp;
+		self->arg = (void *)(uintptr_t)worker_priority;
 		self->wq_nevents = 0;
 		if (os_likely(__workq_newapi)) {
-			(*__libdispatch_workerfunction)(pp);
+			(*__libdispatch_workerfunction)(worker_priority);
 		} else {
 			_pthread_wqthread_legacy_worker_wrap(pp);
 		}
@@ -2683,6 +2662,9 @@ _pthread_workqueue_add_cooperativethreads(int numthreads, pthread_priority_t pri
 {
 	if (__libdispatch_workerfunction == NULL) {
 		return EPERM;
+	}
+	if (!__workq_newapi) {
+		return ENOTSUP;
 	}
 
 	int result = __workq_kernreturn(WQOPS_QUEUE_REQTHREADS2, NULL, numthreads, (int)priority);

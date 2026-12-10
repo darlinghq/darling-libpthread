@@ -132,8 +132,7 @@ __API_AVAILABLE(macos(10.10), ios(8.0))
 int
 _pthread_workqueue_addthreads(int numthreads, pthread_priority_t priority);
 
-// Request cooperative worker threads.
-__API_AVAILABLE(macos(12.0), ios(15.0))
+__API_AVAILABLE(macos(12.0), ios(15.0), tvos(15.0), watchos(8.0))
 int
 _pthread_workqueue_add_cooperativethreads(int numthreads, pthread_priority_t priority);
 
