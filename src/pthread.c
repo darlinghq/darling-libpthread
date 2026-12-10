@@ -58,6 +58,7 @@
 #include <mach/mach_init.h>
 #include <mach/mach_vm.h>
 #include <mach/mach_sync_ipc.h>
+#include <pthread/workgroup_private.h>
 #include <sys/time.h>
 #include <sys/resource.h>
 #include <sys/sysctl.h>
@@ -158,6 +159,7 @@ uint64_t _pthread_debugstart;
 // Global static variables
 //
 static bool __workq_newapi;
+static const struct pthread_workgroup_functions_s *workgroup_functions;
 static uint8_t default_priority;
 #if !VARIANT_DYLD
 static uint8_t max_priority;
@@ -1522,6 +1524,29 @@ pthread_create_suspended_np(pthread_t *thread, const pthread_attr_t *attr,
 {
 	unsigned int flags = _PTHREAD_CREATE_SUSPENDED;
 	return _pthread_create(thread, attr, start_routine, arg, flags);
+}
+
+int
+pthread_create_with_workgroup_np(pthread_t *thread, struct os_workgroup_s *workgroup,
+		const pthread_attr_t *attr, void *(*start_routine)(void *), void *arg)
+{
+	if (workgroup_functions == NULL) {
+		PTHREAD_CLIENT_CRASH(0, "workgroup functions not installed");
+	}
+
+	return workgroup_functions->pwgf_create_with_workgroup(thread, workgroup,
+			attr, start_routine, arg);
+}
+
+void
+pthread_install_workgroup_functions_np(const struct pthread_workgroup_functions_s *functions)
+{
+	if (workgroup_functions != NULL) {
+		PTHREAD_CLIENT_CRASH((uintptr_t)workgroup_functions,
+				"workgroup functions already installed");
+	}
+
+	workgroup_functions = functions;
 }
 
 int
