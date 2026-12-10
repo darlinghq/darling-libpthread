@@ -2654,6 +2654,17 @@ _pthread_workqueue_addthreads(int numthreads, pthread_priority_t priority)
 }
 
 int
+_pthread_workqueue_add_cooperativethreads(int numthreads, pthread_priority_t priority)
+{
+	if (__libdispatch_workerfunction == NULL) {
+		return EPERM;
+	}
+
+	int result = __workq_kernreturn(WQOPS_QUEUE_REQTHREADS2, NULL, numthreads, (int)priority);
+	return result == -1 ? errno : result;
+}
+
+int
 _pthread_workqueue_set_event_manager_priority(pthread_priority_t priority)
 {
 	int res = __workq_kernreturn(WQOPS_SET_EVENT_MANAGER_PRIORITY, NULL, (int)priority, 0);
