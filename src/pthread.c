@@ -1611,6 +1611,14 @@ _pthread_exit(pthread_t self, void *exit_value)
 	// Clear per-thread semaphore cache
 	os_put_cached_semaphore(SEMAPHORE_NULL);
 
+#ifdef DARLING
+	// A joiner may free our TSD as soon as _pthread_terminate publishes
+	// the exit. Release libsystem_kernel's lane before that point.
+	if (_pthread_getspecific_direct(__PTK_DARLING_RPC_RING)) {
+		__bsdthread_ctl(BSDTHREAD_CTL_DARLING_RPC_RING_CLEANUP, 0, 0, 0);
+	}
+#endif
+
 	_pthread_terminate_invoke(self, exit_value);
 }
 

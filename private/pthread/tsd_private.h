@@ -263,6 +263,7 @@
 #ifdef DARLING
 /* Private libsystem_kernel transport state, beyond the iOS Simulator keys. */
 #define __PTK_DARLING_RPC_RING 230
+#define BSDTHREAD_CTL_DARLING_RPC_RING_CLEANUP 0x44525250
 #endif
 
 __BEGIN_DECLS
