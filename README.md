@@ -2,7 +2,7 @@
 
 ## Upstream URL
 
-https://github.com/apple-oss-distributions/libpthread/tree/libpthread-454.120.2
+https://github.com/apple-oss-distributions/libpthread/tree/libpthread-539.100.4
 
 ## Updating Source
 
