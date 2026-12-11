@@ -49,6 +49,7 @@
  * POSIX Pthread Library
  */
 
+#include <mach/port.h>
 #include "internal.h"
 
 #include <stdlib.h>
@@ -58,6 +59,7 @@
 #include <mach/mach_init.h>
 #include <mach/mach_vm.h>
 #include <mach/mach_sync_ipc.h>
+#include <mach/thread_switch.h>
 #include <sys/time.h>
 #include <sys/resource.h>
 #include <sys/sysctl.h>
@@ -106,6 +108,7 @@ static const pthread_attr_t _pthread_attr_default = {
 	// compile time constant for _pthread_default_priority(0)
 	.qosclass  = (1U << (THREAD_QOS_LEGACY - 1 + _PTHREAD_PRIORITY_QOS_CLASS_SHIFT)) |
 			((uint8_t)-1 & _PTHREAD_PRIORITY_PRIORITY_MASK),
+	.work_interval_port = MACH_PORT_NULL,
 };
 
 #if PTHREAD_LAYOUT_SPI
@@ -167,7 +170,13 @@ static int _pthread_count = 1;
 static int pthread_concurrency;
 uintptr_t _pthread_ptr_munge_token;
 
+static bool pthread_yield_to_zero = true;
+
+
 static void (*exitf)(int) = __exit;
+
+// workgroup support
+static struct pthread_workgroup_functions_s *_pthread_workgroup_functions;
 
 // work queue support data
 OS_NORETURN OS_COLD
@@ -195,6 +204,17 @@ static mach_vm_address_t __pthread_stack_hint = 0x30000000;
 #else
 #error no __pthread_stack_hint for this architecture
 #endif
+
+void
+_pthread_globals_init(void *ctx)
+{
+	pthread_globals_t globals = ctx;
+	for (thread_qos_t qos = 0; qos < THREAD_QOS_LAST; qos++) {
+		globals->qmp_logical[qos] = QOS_PARALLELISM_NOT_QUERIED;
+		globals->qmp_physical[qos] = QOS_PARALLELISM_NOT_QUERIED;
+		globals->cluster_physical[qos] = QOS_PARALLELISM_NOT_QUERIED;
+	}
+}
 
 //
 // Function prototypes
@@ -243,8 +263,16 @@ pthread_attr_destroy(pthread_attr_t *attr)
 {
 	int ret = EINVAL;
 	if (attr->sig == _PTHREAD_ATTR_SIG) {
-		attr->sig = 0;
-		ret = 0;
+		if (MACH_PORT_VALID(attr->work_interval_port)) {
+			ret = mach_port_mod_refs(mach_task_self(), attr->work_interval_port,
+					MACH_PORT_RIGHT_SEND, -1);
+			if (ret == KERN_SUCCESS) {
+				attr->sig = 0;
+			}
+		} else {
+			attr->sig = 0;
+			ret = 0;
+		}
 	}
 	return ret;
 }
@@ -537,6 +565,19 @@ pthread_attr_setcpupercent_np(pthread_attr_t *attr, int percent,
 		attr->refillms = (uint32_t)(refillms & 0x00ffffff);
 		attr->cpupercentset = 1;
 		ret = 0;
+	}
+	return ret;
+}
+
+int
+pthread_attr_setworkinterval_np(pthread_attr_t *attr, mach_port_t work_interval_port)
+{
+	int ret = EINVAL;
+	if (attr->sig == _PTHREAD_ATTR_SIG && MACH_PORT_VALID(work_interval_port)) {
+		ret = mach_port_mod_refs(mach_task_self(), work_interval_port, MACH_PORT_RIGHT_SEND, 1);
+		if (ret == KERN_SUCCESS) {
+			attr->work_interval_port = work_interval_port;
+		}
 	}
 	return ret;
 }
@@ -1181,7 +1222,7 @@ pthread_setname_np(const char *name)
 
 }
 
-#if TARGET_OS_OSX
+#if TARGET_OS_OSX || PTHREAD_TARGET_OS_IOS_ONLY
 
 #if _PTHREAD_CONFIG_JIT_WRITE_PROTECT
 
@@ -1192,6 +1233,7 @@ pthread_setname_np(const char *name)
 static union _pthread_jit_config_u {
 	struct {
 		bool allowlist_enabled;
+		bool allowlist_freeze_late;
 		bool allowlist_frozen;
 		uint32_t allowlist_count;
 		pthread_jit_write_callback_t allowlist[];
@@ -1206,11 +1248,21 @@ _Static_assert(sizeof(_pthread_jit_config) == PAGE_MAX_SIZE,
 		((PAGE_MAX_SIZE - offsetof(union _pthread_jit_config_u, allowlist)) / \
 		sizeof(pthread_jit_write_callback_t))
 
+static _pthread_lock _pthread_jit_config_lock = _PTHREAD_LOCK_INITIALIZER;
+
 static void
 _pthread_jit_write_protect_global_init(void)
 {
+	// On lockdown-default platforms, we lock down the allowlist if the process
+	// is JIT-entitled at all.  Otherwise, we lock down only if the process
+	// specifically has the JIT-allowlist entitlement.
+#if _PTHREAD_CONFIG_JIT_LOCKDOWN_DEFAULT
+	bool allowlist_feature_enabled =
+			(__pthread_supported_features & PTHREAD_FEATURE_JIT_ENTITLED);
+#else
 	bool allowlist_feature_enabled =
 			(__pthread_supported_features & PTHREAD_FEATURE_JIT_ALLOWLIST);
+#endif
 	if (os_thread_self_restrict_rwx_is_supported() &&
 			allowlist_feature_enabled) {
 		union _pthread_jit_config_u *config = &_pthread_jit_config;
@@ -1236,6 +1288,9 @@ _pthread_jit_write_protect_global_init(void)
 		}
 
 		config->allowlist_enabled = true;
+		if (__pthread_supported_features & PTHREAD_FEATURE_JIT_FREEZE_LATE) {
+			config->allowlist_freeze_late = true;
+		}
 	}
 }
 
@@ -1245,9 +1300,13 @@ _pthread_jit_write_protect_bulk_image_load_callback(unsigned int image_count,
 {
 	union _pthread_jit_config_u *config = &_pthread_jit_config;
 
-	// Ignore dlopen()s
+	if (config->allowlist_freeze_late) {
+		_pthread_lock_lock(&_pthread_jit_config_lock);
+	}
+
+	// Ignore dlopen()s after the allowlist is frozen
 	if (config->allowlist_frozen) {
-		return;
+		goto done;
 	}
 
 	for (unsigned int i = 0; i < image_count; i++) {
@@ -1282,6 +1341,27 @@ _pthread_jit_write_protect_bulk_image_load_callback(unsigned int image_count,
 			config->allowlist_count++;
 		}
 	}
+
+done:
+	if (config->allowlist_freeze_late) {
+		_pthread_lock_unlock(&_pthread_jit_config_lock);
+	}
+}
+
+static void
+_pthread_jit_write_protect_freeze_config(void)
+{
+	union _pthread_jit_config_u *config = &_pthread_jit_config;
+
+	// By protecting config read-only with set_maximum, prevent an attack
+	// from later altering its protection back to writeable.
+	kern_return_t kr = mach_vm_protect(mach_task_self(),
+			(mach_vm_address_t)config, sizeof(*config),
+			/* set_maximum */ true, VM_PROT_READ);
+	if (kr != KERN_SUCCESS) {
+		PTHREAD_INTERNAL_CRASH(kr, "jit config vm_protect() failed");
+	}
+
 }
 
 static void
@@ -1289,27 +1369,24 @@ _pthread_jit_write_protect_late_init(void)
 {
 	union _pthread_jit_config_u *config = &_pthread_jit_config;
 	if (config->allowlist_enabled) {
-		// Iterate all initial images for allowed functions
-		_dyld_register_for_bulk_image_loads(
-				_pthread_jit_write_protect_bulk_image_load_callback);
+		if (__pthread_supported_features & PTHREAD_FEATURE_JIT_ALLOWLIST) {
+			// Iterate all initial images for allowed functions
+			_dyld_register_for_bulk_image_loads(
+					_pthread_jit_write_protect_bulk_image_load_callback);
+		}
 
-		// Since there's no way to un-register the image load callback, just
-		// remember that we're no longer interested in new images
-		config->allowlist_frozen = true;
-
-		// By protecting config read-only with set_maximum, prevent an attack
-		// from later altering its protection back to writeable.
-		kern_return_t kr = mach_vm_protect(mach_task_self(),
-				(mach_vm_address_t)config, sizeof(*config),
-				/* set_maximum */ true, VM_PROT_READ);
-		if (kr != KERN_SUCCESS) {
-			PTHREAD_INTERNAL_CRASH(kr, "jit config vm_protect() failed");
+		if (!config->allowlist_freeze_late) {
+			// Since there's no way to un-register the image load callback, just
+			// remember that we're no longer interested in new images
+			config->allowlist_frozen = true;
+			_pthread_jit_write_protect_freeze_config();
 		}
 	}
 }
 
 #endif // _PTHREAD_CONFIG_JIT_WRITE_PROTECT
 
+#if TARGET_OS_OSX
 
 void
 pthread_jit_write_protect_np(int enable)
@@ -1338,6 +1415,8 @@ pthread_jit_write_protect_np(int enable)
 #endif // _PTHREAD_CONFIG_JIT_WRITE_PROTECT
 }
 
+#endif // TARGET_OS_OSX
+
 int
 pthread_jit_write_protect_supported_np()
 {
@@ -1360,6 +1439,12 @@ pthread_jit_write_with_callback_np(pthread_jit_write_callback_t callback,
 
 	union _pthread_jit_config_u *config = &_pthread_jit_config;
 	if (config->allowlist_enabled) {
+		if (!config->allowlist_frozen) {
+			PTHREAD_CLIENT_CRASH(config->allowlist_freeze_late,
+					"pthread_jit_write_with_callback_np() called before "
+					"pthread_jit_write_freeze_callbacks_np()");
+		}
+
 		uint32_t i;
 		for (i = 0; i < config->allowlist_count; i++) {
 			if (config->allowlist[i] == callback) {
@@ -1386,7 +1471,34 @@ pthread_jit_write_with_callback_np(pthread_jit_write_callback_t callback,
 #endif // _PTHREAD_CONFIG_JIT_WRITE_PROTECT
 }
 
-#endif // TARGET_OS_OSX
+void
+pthread_jit_write_freeze_callbacks_np(void)
+{
+#if _PTHREAD_CONFIG_JIT_WRITE_PROTECT
+	if (!os_thread_self_restrict_rwx_is_supported()) {
+		return;
+	}
+
+	union _pthread_jit_config_u *config = &_pthread_jit_config;
+
+	if (!config->allowlist_freeze_late) {
+		PTHREAD_CLIENT_CRASH(0, "pthread_jit_write_freeze_callbacks_np() "
+				"called but freeze-late entitlement is missing");
+	}
+
+	_pthread_lock_lock(&_pthread_jit_config_lock);
+	if (config->allowlist_frozen) {
+		PTHREAD_CLIENT_CRASH(0,
+				"pthread_jit_write_freeze_callbacks_np() already called");
+	}
+	config->allowlist_frozen = true;
+	_pthread_lock_unlock(&_pthread_jit_config_lock);
+
+	_pthread_jit_write_protect_freeze_config();
+#endif // _PTHREAD_CONFIG_JIT_WRITE_PROTECT
+}
+
+#endif // TARGET_OS_OSX || PTHREAD_TARGET_OS_IOS_ONLY
 
 OS_ALWAYS_INLINE
 static inline void
@@ -1522,6 +1634,30 @@ pthread_create_suspended_np(pthread_t *thread, const pthread_attr_t *attr,
 {
 	unsigned int flags = _PTHREAD_CREATE_SUSPENDED;
 	return _pthread_create(thread, attr, start_routine, arg, flags);
+}
+
+void
+pthread_install_workgroup_functions_np(
+		const struct pthread_workgroup_functions_s *pwgf)
+{
+	if (_pthread_workgroup_functions) {
+		PTHREAD_CLIENT_CRASH((uintptr_t)_pthread_workgroup_functions,
+				"workgroup functions already installed");
+	}
+
+	_pthread_workgroup_functions = pwgf;
+}
+
+int
+pthread_create_with_workgroup_np(pthread_t *thread, os_workgroup_t wg,
+		const pthread_attr_t *attr, void *(*start_routine)(void *), void *arg)
+{
+	if (!_pthread_workgroup_functions) {
+		PTHREAD_CLIENT_CRASH(0, "workgroup functions not yet installed");
+	}
+
+	return _pthread_workgroup_functions->pwgf_create_with_workgroup(thread, wg,
+			attr, start_routine, arg);
 }
 
 int
@@ -2070,6 +2206,12 @@ __pthread_init(const struct _libpthread_functions *pthread_funcs,
 	_pthread_debugstart = mach_absolute_time();
 #endif
 
+	const char *envvar = _simple_getenv(envp, "PTHREAD_YIELD_TO_ZERO");
+	if (envvar) {
+		pthread_yield_to_zero = (envvar[0] == '1');
+	}
+
+
 	return 0;
 }
 
@@ -2102,7 +2244,14 @@ _pthread_main_thread_init(pthread_t p, mach_port_name_t main_thread_port)
 		// Can't get thread port from kernel or we are forking, fallback to mach_thread_self
 		_pthread_tsd_slot(p, MACH_THREAD_SELF) = mach_thread_self();
 	}
-	_pthread_tsd_slot(p, MIG_REPLY) = mach_reply_port();
+
+	mach_port_t mig_reply_port = MACH_PORT_NULL;
+	mach_port_options_t opts = {
+		.flags = MPO_REPLY_PORT,
+	};
+	mach_port_construct(mach_task_self(), &opts, NULL, &mig_reply_port);
+	_pthread_tsd_slot(p, MIG_REPLY) = mig_reply_port;
+
 	_pthread_tsd_slot(p, MACH_SPECIAL_REPLY) = MACH_PORT_NULL;
 	_pthread_tsd_slot(p, SEMAPHORE_CACHE) = SEMAPHORE_NULL;
 
@@ -2120,10 +2269,60 @@ _pthread_main_thread_postfork_init(pthread_t p)
 	_pthread_set_self_internal(p);
 }
 
+__attribute__((disable_tail_calls))
 int
 sched_yield(void)
 {
-	swtch_pri(0);
+	if (os_likely(pthread_yield_to_zero)) {
+		swtch_pri(0);
+	} else {
+		thread_switch(THREAD_NULL, SWITCH_OPTION_NONE, 0);
+	}
+	return 0;
+}
+
+int
+_pthread_yield_to_enqueuer_4dispatch(unsigned long tsd_slot, void *expected_val,
+		unsigned int timeout_ms)
+{
+	mach_port_t enqueuer_port = MACH_PORT_NULL;
+
+	_pthread_lock_lock(&_pthread_list_lock);
+
+	/* If there are multiple enqueuers to the same queue, this logic does not
+	 * protect us from repeatedly yielding to the same thread which may not be
+	 * able to unblock us. But that is only a major problem if that thread is
+	 * constantly enqueueing to the same queue in a loop. We've not encountered
+	 * that scenario enough to handle that here.
+	 */
+	pthread_t p = NULL;
+	TAILQ_FOREACH(p, &__pthread_head, tl_plist) {
+		if (expected_val) {
+			if (p->tsd[tsd_slot] == expected_val) {
+				enqueuer_port = _pthread_tsd_slot(p, MACH_THREAD_SELF);
+				break;
+			}
+		} else {
+			if (p->tsd[tsd_slot] != NULL) {
+				enqueuer_port = _pthread_tsd_slot(p, MACH_THREAD_SELF);
+				break;
+			}
+		}
+	}
+	_pthread_lock_unlock(&_pthread_list_lock);
+
+	/* This will either do a directed yield if we found a potential enqueuer, or
+	 * do a suppress.
+	 *
+	 * Technically this is racey since we are referencing the enqueuer_port
+	 * without taking an additional reference to it under the list_lock. But
+	 * thread_switch falls back to a suppressed yield if the port is not an
+	 * actual valid thread_port anymore so that's a better win for perf rather
+	 * than taking refs
+	 */
+	thread_switch(enqueuer_port, SWITCH_OPTION_OSLOCK_DEPRESS,
+		(mach_msg_timeout_t) timeout_ms);
+
 	return 0;
 }
 
@@ -2214,6 +2413,15 @@ pthread_stack_frame_decode_np(uintptr_t frame_addr, uintptr_t *return_addr)
 {
 	struct frame_data *frame = (struct frame_data *)frame_addr;
 
+#if __has_feature(ptrauth_calls)
+	/* In the case of Swift async backtraces, the context pointer read from
+	 * the OS stack is signed and will be passed here as `frame_addr`.
+	 * There is no harm in generally stripping this pointer which solves
+	 * this usecase.
+	 */
+	frame = ptrauth_strip(frame, ptrauth_key_process_dependent_data);
+#endif
+
 	if (return_addr) {
 #if __has_feature(ptrauth_calls)
 		*return_addr = (uintptr_t)ptrauth_strip((void *)frame->ret_addr,
@@ -2223,11 +2431,27 @@ pthread_stack_frame_decode_np(uintptr_t frame_addr, uintptr_t *return_addr)
 #endif /* __has_feature(ptrauth_calls) */
 	}
 
+	uintptr_t next_frame = frame->frame_addr_next;
 #if __has_feature(ptrauth_calls)
-	return (uintptr_t)ptrauth_strip((void *)frame->frame_addr_next,
+	next_frame = (uintptr_t)ptrauth_strip((void *)next_frame,
 			ptrauth_key_frame_pointer);
 #endif /* __has_feature(ptrauth_calls) */
-	return (uintptr_t)frame->frame_addr_next;
+#if __LP64__
+	/*
+	 * On our 64 bit platforms the top byte of the frame pointer
+	 * in userspace should always be zeros. Some ABIs might use
+	 * this byte to stash extended information about the frame
+	 * (for example the Swift concurrency ABI does this). On arm64
+	 * TBI makes dereferencing it transparent, but people might
+	 * want to do arithmetic on the resulting pointer.
+	 */
+	/*
+	 * Strip the top byte of the pointer, unconditionally.
+	 */
+	next_frame = next_frame & ~0xFF00000000000000ul;
+#endif /* __LP64__ */
+
+	return next_frame;
 }
 
 #pragma mark pthread workqueue support routines
@@ -2242,6 +2466,7 @@ _pthread_bsdthread_init(struct _pthread_registration_data *data)
 	data->tsd_offset = offsetof(struct pthread_s, tsd);
 	data->mach_thread_self_offset = __TSD_MACH_THREAD_SELF * sizeof(void *);
 	data->joinable_offset_bits = CHAR_BIT * (offsetof(struct pthread_s, tl_policy) + 1);
+	data->wq_quantum_expiry_offset = __PTK_LIBDISPATCH_KEY10 * sizeof(void *);
 
 	int rv = __bsdthread_register(thread_start, start_wqthread, (int)PTHREAD_SIZE,
 			(void*)data, (uintptr_t)sizeof(*data), data->dispatch_queue_offset);
@@ -2289,17 +2514,17 @@ _pthread_bsdthread_init(struct _pthread_registration_data *data)
 
 OS_NOINLINE
 static void
-_pthread_wqthread_legacy_worker_wrap(pthread_priority_t pp)
+_pthread_wqthread_legacy_worker_wrap(pthread_workqueue_function2_arg_t workq_function2_arg)
 {
 	/* Old thread priorities are inverted from where we have them in
 	 * the new flexible priority scheme. The highest priority is zero,
 	 * up to 2, with background at 3.
 	 */
 	pthread_workqueue_function_t func = (pthread_workqueue_function_t)__libdispatch_workerfunction;
-	bool overcommit = (pp & _PTHREAD_PRIORITY_OVERCOMMIT_FLAG);
+	bool overcommit = (workq_function2_arg & _PTHREAD_PRIORITY_OVERCOMMIT_FLAG);
 	int opts = overcommit ? WORKQ_ADDTHREADS_OPTION_OVERCOMMIT : 0;
 
-	switch (_pthread_priority_thread_qos(pp)) {
+	switch (_pthread_priority_thread_qos(workq_function2_arg)) {
 	case THREAD_QOS_USER_INITIATED:
 		return (*func)(WORKQ_HIGH_PRIOQUEUE, opts, NULL);
 	case THREAD_QOS_LEGACY:
@@ -2315,7 +2540,7 @@ _pthread_wqthread_legacy_worker_wrap(pthread_priority_t pp)
 	case THREAD_QOS_BACKGROUND:
 		return (*func)(WORKQ_BG_PRIOQUEUE, opts, NULL);
 	}
-	PTHREAD_INTERNAL_CRASH(pp, "Invalid pthread priority for the legacy interface");
+	PTHREAD_INTERNAL_CRASH(workq_function2_arg, "Invalid pthread priority for the legacy interface");
 }
 
 OS_ALWAYS_INLINE
@@ -2335,6 +2560,7 @@ _pthread_wqthread_priority(int flags)
 	if (flags & WQ_FLAG_THREAD_OVERCOMMIT) {
 		pp |= _PTHREAD_PRIORITY_OVERCOMMIT_FLAG;
 	}
+
 	if (flags & WQ_FLAG_THREAD_PRIO_QOS) {
 		qos = (thread_qos_t)(flags & WQ_FLAG_THREAD_PRIO_MASK);
 		pp = _pthread_priority_make_from_thread_qos(qos, 0, pp);
@@ -2414,6 +2640,13 @@ _pthread_wqthread(pthread_t self, mach_port_t kport, void *stacklowaddr,
 
 	self->tsd[_PTHREAD_TSD_SLOT_PTHREAD_QOS_CLASS] = (void *)pp;
 
+	// Only used for conveying to libdispatch that the thread is coming out to
+	// handle a cooperative request.
+	pthread_workqueue_function2_arg_t workq_function2_arg = pp;
+	if (flags & WQ_FLAG_THREAD_COOPERATIVE) {
+		workq_function2_arg |= _PTHREAD_PRIORITY_COOPERATIVE_FLAG;
+	}
+
 	// avoid spills on the stack hard to keep used stack space minimal
 	if (os_unlikely(nkevents == WORKQ_EXIT_THREAD_NKEVENT)) {
 		_pthread_wqthread_exit(self);
@@ -2431,17 +2664,13 @@ _pthread_wqthread(pthread_t self, mach_port_t kport, void *stacklowaddr,
 		(*__libdispatch_keventfunction)(&self->arg, &self->wq_nevents);
 		__workq_kernreturn(WQOPS_THREAD_KEVENT_RETURN, self->arg, self->wq_nevents, 0);
 	} else {
-		pthread_priority_t worker_priority = pp;
-		if (flags & WQ_FLAG_THREAD_COOPERATIVE) {
-			worker_priority |= _PTHREAD_PRIORITY_COOPERATIVE_FLAG;
-		}
 		self->fun = (void *(*)(void*))__libdispatch_workerfunction;
-		self->arg = (void *)(uintptr_t)worker_priority;
+		self->arg = (void *)(uintptr_t)workq_function2_arg;
 		self->wq_nevents = 0;
 		if (os_likely(__workq_newapi)) {
-			(*__libdispatch_workerfunction)(worker_priority);
+			(*__libdispatch_workerfunction)(workq_function2_arg);
 		} else {
-			_pthread_wqthread_legacy_worker_wrap(pp);
+			_pthread_wqthread_legacy_worker_wrap(workq_function2_arg);
 		}
 		__workq_kernreturn(WQOPS_THREAD_RETURN, NULL, 0, 0);
 	}
@@ -2458,6 +2687,9 @@ _pthread_wqthread(pthread_t self, mach_port_t kport, void *stacklowaddr,
 
 _Static_assert(WORKQ_KEVENT_EVENT_BUFFER_LEN == WQ_KEVENT_LIST_LEN,
 		"Kernel and userland should agree on the event list size");
+
+#define PTHREAD_WORKLOOP_CREATE_OPTIONS_MASK \
+		(uint64_t)(PTHREAD_WORKLOOP_CREATE_WITH_BOUND_THREAD)
 
 void
 pthread_workqueue_setdispatchoffset_np(int offset)
@@ -2660,6 +2892,8 @@ _pthread_workqueue_addthreads(int numthreads, pthread_priority_t priority)
 int
 _pthread_workqueue_add_cooperativethreads(int numthreads, pthread_priority_t priority)
 {
+	int res = 0;
+
 	if (__libdispatch_workerfunction == NULL) {
 		return EPERM;
 	}
@@ -2667,8 +2901,11 @@ _pthread_workqueue_add_cooperativethreads(int numthreads, pthread_priority_t pri
 		return ENOTSUP;
 	}
 
-	int result = __workq_kernreturn(WQOPS_QUEUE_REQTHREADS2, NULL, numthreads, (int)priority);
-	return result == -1 ? errno : result;
+	res = __workq_kernreturn(WQOPS_QUEUE_REQTHREADS2, NULL, numthreads, (int)priority);
+	if (res == -1) {
+		res = errno;
+	}
+	return res;
 }
 
 int
@@ -2682,6 +2919,15 @@ _pthread_workqueue_set_event_manager_priority(pthread_priority_t priority)
 }
 
 int
+_pthread_workqueue_allow_send_signals(int preserve_signum)
+{
+	// For chroot, the syscall would just return EINVAL until the
+	// build platform moves to SunburstE.
+	sigset_t set = sigmask(preserve_signum);
+	return __bsdthread_ctl(BSDTHREAD_CTL_WORKQ_ALLOW_SIGMASK, set, 0, 0);
+}
+
+int
 _pthread_workloop_create(uint64_t workloop_id, uint64_t options, pthread_attr_t *attr)
 {
 	struct kqueue_workloop_params params = {
@@ -2690,7 +2936,7 @@ _pthread_workloop_create(uint64_t workloop_id, uint64_t options, pthread_attr_t 
 		.kqwlp_flags = 0,
 	};
 
-	if (!attr) {
+	if ((!attr) || (options & ~PTHREAD_WORKLOOP_CREATE_OPTIONS_MASK)) {
 		return EINVAL;
 	}
 
@@ -2708,6 +2954,15 @@ _pthread_workloop_create(uint64_t workloop_id, uint64_t options, pthread_attr_t 
 		params.kqwlp_flags |= KQ_WORKLOOP_CREATE_CPU_PERCENT;
 		params.kqwlp_cpu_percent = attr->cpupercent;
 		params.kqwlp_cpu_refillms = attr->refillms;
+	}
+
+	if (MACH_PORT_VALID(attr->work_interval_port)) {
+		params.kqwlp_flags |= KQ_WORKLOOP_CREATE_WORK_INTERVAL;
+		params.kqwl_wi_port = attr->work_interval_port;
+	}
+
+	if (options & PTHREAD_WORKLOOP_CREATE_WITH_BOUND_THREAD) {
+		params.kqwlp_flags |= KQ_WORKLOOP_CREATE_WITH_BOUND_THREAD;
 	}
 
 	int res = __kqueue_workloop_ctl(KQ_WORKLOOP_CREATE, 0, &params,
