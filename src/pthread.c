@@ -2247,13 +2247,13 @@ _pthread_bsdthread_init(struct _pthread_registration_data *data)
 			(void*)data, (uintptr_t)sizeof(*data), data->dispatch_queue_offset);
 
 	if (rv > 0) {
+#ifndef DARLING
 		int required_features =
 				PTHREAD_FEATURE_FINEPRIO |
 				PTHREAD_FEATURE_BSDTHREADCTL |
 				PTHREAD_FEATURE_SETSELF |
 				PTHREAD_FEATURE_QOS_MAINTENANCE |
 				PTHREAD_FEATURE_QOS_DEFAULT;
-#ifdef DARLING
 		if ((rv & required_features) != required_features) {
 			PTHREAD_INTERNAL_CRASH(rv, "Missing required kernel support");
 		}
