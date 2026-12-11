@@ -49,12 +49,11 @@
 
 #ifndef __ASSEMBLER__
 
-#include <System/machine/cpu_capabilities.h>
+#include <machine/cpu_capabilities.h>
 #include <sys/cdefs.h>
 #include <TargetConditionals.h>
 #include <Availability.h>
 #include <os/tsd.h>
-#include <pthread/spinlock_private.h>
 
 /* Constant TSD slots for inline pthread_getspecific() usage. */
 
@@ -106,7 +105,7 @@
 /* for usage by dyld */
 #define __PTK_LIBC_DYLD_Unwind_SjLj_Key	18
 
-/* Keys 20-29 for libdispatch usage */
+/* Keys 20-29,120-125 for libdispatch usage */
 #define __PTK_LIBDISPATCH_KEY0		20
 #define __PTK_LIBDISPATCH_KEY1		21
 #define __PTK_LIBDISPATCH_KEY2		22
@@ -117,6 +116,12 @@
 #define __PTK_LIBDISPATCH_KEY7		27
 #define __PTK_LIBDISPATCH_KEY8		28
 #define __PTK_LIBDISPATCH_KEY9		29
+
+#define __PTK_LIBDISPATCH_KEY10		120
+#define __PTK_LIBDISPATCH_KEY11		121
+#define __PTK_LIBDISPATCH_KEY12		122
+#define __PTK_LIBDISPATCH_KEY13		123
+#define __PTK_LIBDISPATCH_KEY14		124
 
 /* Keys 30-255 for Non Libsystem usage */
 
@@ -229,16 +234,15 @@
 #define __PTK_LIBDISPATCH_WORKGROUP_KEY3		118
 #define __PTK_LIBDISPATCH_WORKGROUP_KEY4		119
 
-/* Keys 190 - 194 are for the use of PerfUtils */
-#define __PTK_PERF_UTILS_KEY0		190
-#define __PTK_PERF_UTILS_KEY1		191
-#define __PTK_PERF_UTILS_KEY2		192
-#define __PTK_PERF_UTILS_KEY3		193
-#define __PTK_PERF_UTILS_KEY4		194
+/* 120 - 124 : libdispatch, see above */
+
+/* 125 - 209 for shared cache dylibs __thread support */
 
 #ifdef DARLING
-/* Keys 200 - 209 are for Darling */
-/* These keys seem to be entirely unused by Apple, so they should be safe to use in Darling. */
+/* Keys 200 - 209 are for Darling.  Apple reserves 125 - 209 for the shared cache
+ * dylibs' __thread support; Darling does not use that path, while these keys are
+ * taken by the libsystem_kernel emulation (darling-xnu,
+ * darling/src/libsystem_kernel/emulation/include/common/tsd.h), so they stay here. */
 #define __PTK_DARLING_KEY0 200
 #define __PTK_DARLING_KEY1 201
 #define __PTK_DARLING_KEY2 202
@@ -251,14 +255,23 @@
 #define __PTK_DARLING_KEY9 209
 #endif
 
-/* Keys 210 - 229 are for libSystem usage within the iOS Simulator */
-/* They are offset from their corresponding libSystem keys by 200 */
-#define __PTK_LIBC_SIM_LOCALE_KEY	210
-#define __PTK_LIBC_SIM_TTYNAME_KEY	211
+/* Keys 210 - 216 are for libSystem usage within the iOS Simulator
+   for runtimes older than iOS 15.4.
+   They are offset from their corresponding libSystem keys by 200.
+   Keys 217-229 are also reserved for Simulator libSystem. */
+#define __PTK_LIBC_SIM_LOCALE_KEY		210
 #define __PTK_LIBC_SIM_LOCALTIME_KEY	212
-#define __PTK_LIBC_SIM_GMTIME_KEY	213
+#define __PTK_LIBC_SIM_GMTIME_KEY		213
 #define __PTK_LIBC_SIM_GDTOA_BIGINT_KEY	214
 #define __PTK_LIBC_SIM_PARSEFLOAT_KEY	215
+#define __PTK_LIBC_SIM_TTYNAME_KEY		216
+
+/* objc_trace */
+#define __PTK_PERF_UTILS_KEY0   	230
+
+/* libsanitizers */
+#define __PTK_LIBSANITIZERS_KEY0		231
+#define __PTK_LIBSANITIZERS_KEY1		232
 
 __BEGIN_DECLS
 
@@ -291,7 +304,7 @@ extern const struct pthread_layout_offsets_s {
 __header_always_inline int
 _pthread_has_direct_tsd(void)
 {
-#if TARGET_IPHONE_SIMULATOR
+#if TARGET_OS_SIMULATOR
 	return 0;
 #else
 	return 1;
@@ -302,7 +315,7 @@ _pthread_has_direct_tsd(void)
 __header_always_inline void *
 _pthread_getspecific_direct(unsigned long slot)
 {
-#if TARGET_IPHONE_SIMULATOR
+#if TARGET_OS_SIMULATOR
 	return pthread_getspecific(slot);
 #else
 	return _os_tsd_get_direct(slot);
@@ -314,7 +327,7 @@ _pthread_getspecific_direct(unsigned long slot)
 __header_always_inline int
 _pthread_setspecific_direct(unsigned long slot, void * val)
 {
-#if TARGET_IPHONE_SIMULATOR
+#if TARGET_OS_SIMULATOR
 	return _pthread_setspecific_static(slot, val);
 #else
 	return _os_tsd_set_direct(slot, val);
