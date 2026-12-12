@@ -260,6 +260,13 @@
 #define __PTK_LIBC_SIM_GDTOA_BIGINT_KEY	214
 #define __PTK_LIBC_SIM_PARSEFLOAT_KEY	215
 
+#ifdef DARLING
+/* Private libsystem_kernel transport state, beyond the iOS Simulator keys. */
+#define __PTK_DARLING_RPC_RING 230
+#define BSDTHREAD_CTL_DARLING_RPC_RING_CLEANUP 0x44525250
+#define BSDTHREAD_CTL_DARLING_RPC_RING_ENABLE  0x44525251
+#endif
+
 __BEGIN_DECLS
 
 extern void *pthread_getspecific(unsigned long);
