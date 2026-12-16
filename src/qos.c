@@ -207,6 +207,44 @@ _pthread_qos_class_decode(pthread_priority_t pp, int *relpri, unsigned long *fla
 	return qc;
 }
 
+pthread_priority_t
+_pthread_qos_class_and_override_encode(qos_class_t qc, int relpri, unsigned long flags, qos_class_t qco)
+{
+	thread_qos_t req = _pthread_qos_class_to_thread_qos(qc);
+	thread_qos_t ovr = _pthread_qos_class_to_thread_qos(qco);
+	return _pthread_priority_make_from_thread_qos_and_override(req, relpri, ovr, flags);
+}
+
+qos_class_t
+_pthread_qos_class_and_override_decode(pthread_priority_t pp, int *relpri,
+		unsigned long *flags, qos_class_t *qco)
+{
+	thread_qos_t req = _pthread_priority_thread_qos(pp);
+	thread_qos_t ovr = _pthread_priority_thread_override_qos(pp);
+
+	if (qco) *qco = _pthread_qos_class_from_thread_qos(ovr);
+	if (flags) *flags = (pp & _PTHREAD_PRIORITY_FLAGS_MASK);
+	if (relpri) *relpri = _pthread_priority_relpri(pp);
+
+	return _pthread_qos_class_from_thread_qos(req);
+}
+
+pthread_priority_t
+_pthread_sched_pri_encode(int sched_pri, unsigned long flags)
+{
+	return _pthread_priority_make_from_sched_pri(sched_pri, flags);
+}
+
+int
+_pthread_sched_pri_decode(pthread_priority_t pp, unsigned long *flags)
+{
+	// Strip out SCHED_PRI flag and keep the rest
+	if (flags)
+		*flags = (pp & (_PTHREAD_PRIORITY_FLAGS_MASK & ~_PTHREAD_PRIORITY_SCHED_PRI_FLAG));
+
+	return _pthread_priority_sched_pri(pp);
+}
+
 // Encode a legacy workqueue API priority into a pthread_priority_t. This API
 // is deprecated and can be removed when the simulator no longer uses it.
 pthread_priority_t
@@ -228,12 +266,13 @@ _pthread_qos_class_encode_workqueue(int queue_priority, unsigned long flags)
 #define _PTHREAD_SET_SELF_OUTSIDE_QOS_SKIP \
 		(_PTHREAD_SET_SELF_QOS_FLAG | _PTHREAD_SET_SELF_FIXEDPRIORITY_FLAG | \
 		 _PTHREAD_SET_SELF_TIMESHARE_FLAG | \
-		 _PTHREAD_SET_SELF_ALTERNATE_AMX)
+		 _PTHREAD_SET_SELF_ALTERNATE_CLUSTER)
 
 int
 _pthread_set_properties_self(_pthread_set_flags_t flags,
 		pthread_priority_t priority, mach_port_t voucher)
 {
+
 	pthread_t self = pthread_self();
 	_pthread_set_flags_t kflags = flags;
 	int rv = 0;
@@ -255,8 +294,12 @@ skip:
 	 // attributes then we still want to set the TSD in userspace.
 	if ((flags & _PTHREAD_SET_SELF_QOS_FLAG) != 0) {
 		if (rv == 0 || errno == ENOENT) {
-			_pthread_setspecific_direct(_PTHREAD_TSD_SLOT_PTHREAD_QOS_CLASS, 
-					priority);
+
+			// Mask away any override information in the priority and only put req QoS
+			// information in the TSD
+			priority &= ~(_PTHREAD_PRIORITY_OVERRIDE_QOS_FLAG | _PTHREAD_PRIORITY_VALID_OVERRIDE_QOS_MASK);
+
+			_pthread_setspecific_direct(_PTHREAD_TSD_SLOT_PTHREAD_QOS_CLASS, priority);
 		}
 	}
 
@@ -279,9 +322,9 @@ pthread_set_timeshare_self(void)
 }
 
 int
-pthread_prefer_alternate_amx_self(void)
+pthread_prefer_alternate_cluster_self(void)
 {
-	return _pthread_set_properties_self(_PTHREAD_SET_SELF_ALTERNATE_AMX, 0, 0);
+	return _pthread_set_properties_self(_PTHREAD_SET_SELF_ALTERNATE_CLUSTER, 0, 0);
 }
 
 
@@ -512,7 +555,7 @@ _pthread_workqueue_parallelism_for_priority(int qos, unsigned long flags)
 	int rc = __bsdthread_ctl(BSDTHREAD_CTL_QOS_MAX_PARALLELISM, qos, flags, 0);
 	if (os_unlikely(rc == -1)) {
 		rc = errno;
-		if (rc != EINVAL) {
+		if (rc != EINVAL && rc != ENOTSUP) {
 			PTHREAD_INTERNAL_CRASH(rc, "qos_max_parallelism failed");
 		}
 #if defined(__ppc__)
@@ -521,6 +564,12 @@ _pthread_workqueue_parallelism_for_priority(int qos, unsigned long flags)
 #else
 		if (flags & _PTHREAD_QOS_PARALLELISM_COUNT_LOGICAL) {
 			return *(uint8_t *)_COMM_PAGE_LOGICAL_CPUS;
+		} else if (flags & _PTHREAD_QOS_PARALLELISM_CLUSTER_SHARED_RSRC) {
+			if (rc == ENOTSUP) {
+				return 0; /* Not supported on this hardware */
+			} else {
+				__builtin_trap();
+			}
 		} else {
 			return *(uint8_t *)_COMM_PAGE_PHYSICAL_CPUS;
 		}
@@ -542,14 +591,23 @@ pthread_qos_max_parallelism(qos_class_t qos, unsigned long flags)
 		return -1;
 	}
 
+	if (flags & ~(PTHREAD_MAX_PARALLELISM_PHYSICAL | PTHREAD_MAX_PARALLELISM_CLUSTER)) {
+		errno = EINVAL;
+		return -1;
+	}
+
 	unsigned long syscall_flags = _PTHREAD_QOS_PARALLELISM_COUNT_LOGICAL;
 	uint16_t *ptr = &_pthread_globals()->qmp_logical[thread_qos];
 
 	if (flags & PTHREAD_MAX_PARALLELISM_PHYSICAL) {
 		syscall_flags = 0;
 		ptr = &_pthread_globals()->qmp_physical[thread_qos];
+	} else if (flags & PTHREAD_MAX_PARALLELISM_CLUSTER) {
+		syscall_flags = _PTHREAD_QOS_PARALLELISM_CLUSTER_SHARED_RSRC;
+		ptr = &_pthread_globals()->cluster_physical[thread_qos];
 	}
-	if (*ptr == 0) {
+
+	if (*ptr == QOS_PARALLELISM_NOT_QUERIED) {
 		*ptr = _pthread_workqueue_parallelism_for_priority(thread_qos, syscall_flags);
 	}
 	return *ptr;
@@ -564,8 +622,12 @@ pthread_time_constraint_max_parallelism(unsigned long flags)
 	if (flags & PTHREAD_MAX_PARALLELISM_PHYSICAL) {
 		syscall_flags = 0;
 		ptr = &_pthread_globals()->qmp_physical[0];
+	} else if (flags & PTHREAD_MAX_PARALLELISM_CLUSTER) {
+		errno = EINVAL;
+		return -1;
 	}
-	if (*ptr == 0) {
+
+	if (*ptr == QOS_PARALLELISM_NOT_QUERIED) {
 		*ptr = _pthread_workqueue_parallelism_for_priority(0,
 				syscall_flags | _PTHREAD_QOS_PARALLELISM_REALTIME);
 	}

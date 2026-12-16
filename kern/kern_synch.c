@@ -95,12 +95,9 @@ lck_mtx_t *pthread_list_mlock;
 #define PTH_HASHSIZE 100
 
 static LIST_HEAD(pthhashhead, ksyn_wait_queue) *pth_glob_hashtbl;
-static unsigned long pthhash;
+static unsigned long pth_hash_mask;
 
 static LIST_HEAD(, ksyn_wait_queue) pth_free_list;
-
-static zone_t kwq_zone; /* zone for allocation of ksyn_queue */
-static zone_t kwe_zone;	/* zone for allocation of ksyn_waitq_element */
 
 #define SEQFIT 0
 #define FIRSTFIT 1
@@ -132,12 +129,15 @@ struct ksyn_wait_queue {
 	thread_t kw_owner;		/* current owner or THREAD_NULL, has a +1 */
 	uint64_t kw_object;		/* object backing in shared mode */
 	uint64_t kw_offset;		/* offset inside the object in shared mode */
+	time_t  kw_stamp;               /* used for upkeep before free */
 	int	kw_pflags;		/* flags under listlock protection */
-	struct timeval kw_ts;		/* timeval need for upkeep before free */
 	int	kw_iocount;		/* inuse reference */
-	int 	kw_dropcount;		/* current users unlocking... */
-	
-	int	kw_type;		/* queue type like mutex, cvar, etc */
+	int	kw_dropcount;		/* current users unlocking... */
+
+	uint16_t kw_type;		/* queue type like mutex, cvar, etc */
+	uint16_t kw_kflags;
+	uint8_t  kw_qos_override;	/* QoS of max waiter during contention period */
+
 	uint32_t kw_inqueue;		/* num of waiters held */
 	uint32_t kw_fakecount;		/* number of error/prepost fakes */
 	uint32_t kw_highseq;		/* highest seq in the queue */
@@ -162,9 +162,7 @@ struct ksyn_wait_queue {
 		uint32_t seq; /* prepost of missed wakeup limit seq */
 		uint32_t returnbits; /* return bits value for missed wakeup threads */
 	} kw_intr;
-	
-	int 	kw_kflags;
-	int		kw_qos_override;	/* QoS of max waiter during contention period */
+
 	struct turnstile *kw_turnstile;
 	struct ksyn_queue kw_ksynqueues[KSYN_QUEUE_MAX];	/* queues to hold threads */
 	lck_spin_t kw_lock;		/* spinlock protecting this structure */
@@ -223,6 +221,9 @@ thread_call_t psynch_thcall;
 
 #define KSYN_WQTYPE_MUTEXDROP	(KSYN_WQTYPE_INDROP | KSYN_WQTYPE_MTX)
 
+static KALLOC_TYPE_DEFINE(kwq_zone, struct ksyn_wait_queue, KT_DEFAULT);
+static KALLOC_TYPE_DEFINE(kwe_zone, struct ksyn_waitq_element, KT_DEFAULT);
+
 static inline int
 _kwq_type(ksyn_wait_queue_t kwq)
 {
@@ -251,6 +252,8 @@ static int _wait_result_to_errno(wait_result_t result);
 
 static int ksyn_wait(ksyn_wait_queue_t, kwq_queue_type_t, uint32_t, int, uint64_t, uint16_t, thread_continue_t, block_hint_t);
 static kern_return_t ksyn_signal(ksyn_wait_queue_t, kwq_queue_type_t, ksyn_waitq_element_t, uint32_t);
+static kern_return_t
+ksyn_signal_thread(ksyn_wait_queue_t kwq, kwq_queue_type_t kqi, ksyn_waitq_element_t kwe, uint32_t updateval);
 static void ksyn_freeallkwe(ksyn_queue_t kq);
 
 static kern_return_t ksyn_mtxsignal(ksyn_wait_queue_t, ksyn_waitq_element_t kwe, uint32_t, thread_t *);
@@ -523,6 +526,8 @@ ksyn_wqlock(ksyn_wait_queue_t kwq)
 static void
 ksyn_wqunlock(ksyn_wait_queue_t kwq)
 {
+	/* remove timeout override when rdar://96649414 is addressed */
+	pthread_kern->abandon_preemption_disable_measurement();
 	lck_spin_unlock(&kwq->kw_lock);
 }
 
@@ -912,7 +917,7 @@ ksyn_prepost(ksyn_wait_queue_t kwq, ksyn_waitq_element_t kwe, uint32_t state,
 }
 
 static void
-ksyn_cvsignal(ksyn_wait_queue_t ckwq, thread_t th, uint32_t uptoseq,
+_ksyn_cvsignal_any(ksyn_wait_queue_t ckwq, uint32_t uptoseq,
 		uint32_t signalseq, uint32_t *updatebits, int *broadcast,
 		ksyn_waitq_element_t *nkwep)
 {
@@ -920,25 +925,9 @@ ksyn_cvsignal(ksyn_wait_queue_t ckwq, thread_t th, uint32_t uptoseq,
 	ksyn_waitq_element_t nkwe = NULL;
 	ksyn_queue_t kq = &ckwq->kw_ksynqueues[KSYN_QUEUE_WRITE];
 
-	uptoseq &= PTHRW_COUNT_MASK;
-
-	// Find the specified thread to wake.
-	if (th != THREAD_NULL) {
-		uthread_t uth = pthread_kern->get_bsdthread_info(th);
-		kwe = pthread_kern->uthread_get_uukwe(uth);
-		if (kwe->kwe_kwqqueue != ckwq ||
-		    is_seqhigher(kwe->kwe_lockseq, uptoseq)) {
-			// Unless it's no longer waiting on this CV...
-			kwe = NULL;
-			// ...in which case we post a broadcast instead.
-			*broadcast = 1;
-			return;
-		}
-	}
-
 	// If no thread was specified, find any thread to wake (with the right
 	// sequence number).
-	while (th == THREAD_NULL) {
+	while (true) {
 		if (kwe == NULL) {
 			kwe = ksyn_queue_find_signalseq(ckwq, kq, uptoseq, signalseq);
 		}
@@ -948,7 +937,7 @@ ksyn_cvsignal(ksyn_wait_queue_t ckwq, thread_t th, uint32_t uptoseq,
 			// reacquiring the lock after allocation in
 			// case anything new shows up.
 			ksyn_wqunlock(ckwq);
-			nkwe = (ksyn_waitq_element_t)zalloc(kwe_zone);
+			nkwe = zalloc_flags(kwe_zone, Z_WAITOK | Z_ZERO | Z_NOFAIL);
 			ksyn_wqlock(ckwq);
 		} else {
 			break;
@@ -998,6 +987,67 @@ ksyn_cvsignal(ksyn_wait_queue_t ckwq, thread_t th, uint32_t uptoseq,
 	}
 
 	*nkwep = nkwe;
+}
+
+static void
+_ksyn_cvsignal_thread(ksyn_wait_queue_t ckwq, thread_t th, uint32_t uptoseq,
+		uint32_t signalseq, uint32_t *updatebits, int *broadcast)
+{
+	uthread_t uth = pthread_kern->get_bsdthread_info(th);
+	ksyn_waitq_element_t kwe = pthread_kern->uthread_get_uukwe(uth);
+
+	kern_return_t ret = ksyn_signal_thread(ckwq, KSYN_QUEUE_WRITE, kwe, PTH_RWL_MTX_WAIT);
+
+	if (ret != KERN_SUCCESS) {
+		// Treat this as if we aren't waiting on the ckwq
+		*broadcast = 1;
+		return;
+	}
+
+	// At this point we know that the kwe is no longer on the ckwq queue
+	// (It was removed in ksyn_signal_thread)
+
+	if (kwe->kwe_state != KWE_THREAD_INWAIT) {
+		panic("kwe is not in a valid state: %d", kwe->kwe_state);
+	}
+
+	if (is_seqhigher(kwe->kwe_lockseq, uptoseq)) {
+		// No longer waiting on the CV, broadcast instead
+		*broadcast = 1;
+		return;
+	}
+
+	if (is_seqlower(kwe->kwe_lockseq, signalseq)) {
+		/*
+		 * A valid thread in our range, but lower than our signal.
+		 * Matching it may leave our match with nobody to wake it if/when
+		 * it arrives (the signal originally meant for this thread might
+		 * not successfully wake it).
+		 *
+		 * Convert to broadcast - may cause some spurious wakeups
+		 * (allowed by spec), but avoids starvation (better choice).
+		 */
+		*broadcast = 1;
+		return;
+	}
+
+	*updatebits += PTHRW_INC;
+}
+
+
+static void
+ksyn_cvsignal(ksyn_wait_queue_t ckwq, thread_t th, uint32_t uptoseq,
+		uint32_t signalseq, uint32_t *updatebits, int *broadcast,
+		ksyn_waitq_element_t *nkwep)
+{
+	uptoseq &= PTHRW_COUNT_MASK;
+
+	// Find the specified thread to wake.
+	if (th != THREAD_NULL) {
+		_ksyn_cvsignal_thread(ckwq, th, uptoseq, signalseq, updatebits, broadcast);
+	} else {
+		_ksyn_cvsignal_any(ckwq, uptoseq, signalseq, updatebits, broadcast, nkwep);
+	}
 }
 
 static int
@@ -1125,7 +1175,7 @@ _psynch_cvwait(__unused proc_t p, user_addr_t cv, uint64_t cvlsgen,
 	int error = 0;
 	uint32_t updatebits = 0;
 	ksyn_wait_queue_t ckwq = NULL;
-	ksyn_waitq_element_t kwe, nkwe = NULL;
+	ksyn_waitq_element_t kwe = NULL;
 	
 	/* for conformance reasons */
 	pthread_kern->__pthread_testcancel(0);
@@ -1171,6 +1221,7 @@ _psynch_cvwait(__unused proc_t p, user_addr_t cv, uint64_t cvlsgen,
 	ksyn_queue_t kq = &ckwq->kw_ksynqueues[KSYN_QUEUE_WRITE];
 	kwe = ksyn_queue_find_cvpreposeq(kq, lockseq);
 	if (kwe != NULL) {
+		ksyn_waitq_element_t nkwe = NULL;
 		if (kwe->kwe_state == KWE_THREAD_PREPOST) {
 			if ((kwe->kwe_lockseq & PTHRW_COUNT_MASK) == lockseq) {
 				/* we can safely consume a reference, so do so */
@@ -1209,6 +1260,12 @@ _psynch_cvwait(__unused proc_t p, user_addr_t cv, uint64_t cvlsgen,
 			ksyn_cvupdate_fixup(ckwq, &updatebits);
 			*retval = updatebits;
 		}
+
+		ksyn_wqunlock(ckwq);
+
+		if (nkwe != NULL) {
+			zfree(kwe_zone, nkwe);
+		}
 	} else {
 		uint64_t abstime = 0;
 		uint16_t kwe_flags = 0;
@@ -1229,13 +1286,7 @@ _psynch_cvwait(__unused proc_t p, user_addr_t cv, uint64_t cvlsgen,
 		// ksyn_wait drops wait queue lock
 	}
 	
-	ksyn_wqunlock(ckwq);
-
-	if (nkwe != NULL) {
-		zfree(kwe_zone, nkwe);
-	}
 out:
-
 	PTHREAD_TRACE(psynch_cvar_kwait | DBG_FUNC_END, cv, error, updatebits, 2);
 
 	ksyn_wqrelease(ckwq, 1, (KSYN_WQTYPE_INWAIT | KSYN_WQTYPE_CVAR));
@@ -1250,9 +1301,13 @@ psynch_cvcontinue(void *parameter, wait_result_t result)
 	ksyn_wait_queue_t ckwq = parameter;
 	ksyn_waitq_element_t kwe = pthread_kern->uthread_get_uukwe(uth);
 
+	// cvsignal will modify the kwe after waking up the thread.
+	// to ensure the kwe remains valid until cvsignal is done with
+	// it we must acquire the ckwq lock here
+	ksyn_wqlock(ckwq);
+
 	int error = _wait_result_to_errno(result);
 	if (error != 0) {
-		ksyn_wqlock(ckwq);
 		/* just in case it got woken up as we were granting */
 		int retval = kwe->kwe_psynchretval;
 		pthread_kern->uthread_set_returnval(uth, retval);
@@ -1296,6 +1351,8 @@ psynch_cvcontinue(void *parameter, wait_result_t result)
 		if ((kwe->kwe_psynchretval & PTH_RWS_CV_MBIT) != 0) {
 			val = PTHRW_INC | PTH_RWS_CV_CBIT;
 		}
+
+		ksyn_wqunlock(ckwq);
 		PTHREAD_TRACE(psynch_cvar_kwait | DBG_FUNC_END, ckwq->kw_addr,
 				val, 0, 4);
 		pthread_kern->uthread_set_returnval(uth, val);
@@ -1533,13 +1590,13 @@ prepost:
 void
 pth_global_hashinit(void)
 {
-	pth_glob_hashtbl = hashinit(PTH_HASHSIZE * 4, M_PROC, &pthhash);
+	pth_glob_hashtbl = hashinit(PTH_HASHSIZE * 4, M_PROC, &pth_hash_mask);
 }
 
 void
 _pth_proc_hashinit(proc_t p)
 {
-	void *ptr = hashinit(PTH_HASHSIZE, M_PCB, &pthhash);
+	void *ptr = hashinit(PTH_HASHSIZE, M_PCB, &pth_hash_mask);
 	if (ptr == NULL) {
 		panic("pth_proc_hashinit: hash init returned 0\n");
 	}
@@ -1558,14 +1615,14 @@ ksyn_wq_hash_lookup(user_addr_t uaddr, proc_t p, int flags,
 	struct pthhashhead *hashptr;
 	if ((flags & PTHREAD_PSHARED_FLAGS_MASK) == PTHREAD_PROCESS_SHARED) {
 		hashptr = pth_glob_hashtbl;
-		LIST_FOREACH(kwq, &hashptr[object & pthhash], kw_hash) {
+		LIST_FOREACH(kwq, &hashptr[object & pth_hash_mask], kw_hash) {
 			if (kwq->kw_object == object && kwq->kw_offset == offset) {
 				break;
 			}
 		}
 	} else {
 		hashptr = pthread_kern->proc_get_pthhash(p);
-		LIST_FOREACH(kwq, &hashptr[uaddr & pthhash], kw_hash) {
+		LIST_FOREACH(kwq, &hashptr[uaddr & pth_hash_mask], kw_hash) {
 			if (kwq->kw_addr == uaddr) {
 				break;
 			}
@@ -1581,7 +1638,7 @@ _pth_proc_hashdelete(proc_t p)
 {
 	struct pthhashhead * hashptr;
 	ksyn_wait_queue_t kwq;
-	unsigned long hashsize = pthhash + 1;
+	unsigned long hashsize = pth_hash_mask + 1;
 	unsigned long i;
 	
 	hashptr = pthread_kern->proc_get_pthhash(p);
@@ -1610,7 +1667,7 @@ _pth_proc_hashdelete(proc_t p)
 		}
 	}
 	pthread_list_unlock();
-	FREE(hashptr, M_PROC);
+	hashdestroy(hashptr, M_PROC, pth_hash_mask);
 }
 
 /* no lock held for this as the waitqueue is getting freed */
@@ -1691,8 +1748,8 @@ ksyn_wqfind(user_addr_t uaddr, uint32_t mgen, uint32_t ugen, uint32_t sgen,
 			// Drop the lock to allocate a new kwq and retry.
 			pthread_list_unlock();
 
-			nkwq = (ksyn_wait_queue_t)zalloc(kwq_zone);
-			bzero(nkwq, sizeof(struct ksyn_wait_queue));
+			nkwq = zalloc_flags(kwq_zone, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+
 			int i;
 			for (i = 0; i < KSYN_QUEUE_MAX; i++) {
 				ksyn_queue_init(&nkwq->kw_ksynqueues[i]);
@@ -1705,9 +1762,9 @@ ksyn_wqfind(user_addr_t uaddr, uint32_t mgen, uint32_t ugen, uint32_t sgen,
 			nkwq = NULL; // Don't free.
 			if ((flags & PTHREAD_PSHARED_FLAGS_MASK) == PTHREAD_PROCESS_SHARED) {
 				kwq->kw_pflags |= KSYN_WQ_SHARED;
-				LIST_INSERT_HEAD(&hashptr[object & pthhash], kwq, kw_hash);
+				LIST_INSERT_HEAD(&hashptr[object & pth_hash_mask], kwq, kw_hash);
 			} else {
-				LIST_INSERT_HEAD(&hashptr[uaddr & pthhash], kwq, kw_hash);
+				LIST_INSERT_HEAD(&hashptr[uaddr & pth_hash_mask], kwq, kw_hash);
 			}
 			kwq->kw_pflags |= KSYN_WQ_INHASH;
 		} else if (kwq != NULL) {
@@ -1802,12 +1859,13 @@ ksyn_wqrelease(ksyn_wait_queue_t kwq, int qfreenow, int wqtype)
 					kwq->kw_addr, kwq->kw_lword, kwq->kw_uword, kwq->kw_sword);
 
 			if (qfreenow == 0) {
-				microuptime(&kwq->kw_ts);
+				struct timeval t;
+
+				microuptime(&t);
+				kwq->kw_stamp = t.tv_sec;
 				LIST_INSERT_HEAD(&pth_free_list, kwq, kw_list);
 				kwq->kw_pflags |= KSYN_WQ_FLIST;
 				if (psynch_cleanupset == 0) {
-					struct timeval t;
-					microuptime(&t);
 					t.tv_sec += KSYN_CLEANUP_DEADLINE;
 					deadline = tvtoabstime(&t);
 					thread_call_enter_delayed(psynch_thcall, deadline);
@@ -1841,12 +1899,12 @@ psynch_wq_cleanup(__unused void *param, __unused void * param1)
 	
 	microuptime(&t);
 	
-	LIST_FOREACH(kwq, &pth_free_list, kw_list) {
+	LIST_FOREACH_SAFE(kwq, &pth_free_list, kw_list, tmp) {
 		if (_kwq_is_used(kwq) || kwq->kw_iocount != 0) {
 			// still in use
 			continue;
 		}
-		__darwin_time_t diff = t.tv_sec - kwq->kw_ts.tv_sec;
+		__darwin_time_t diff = t.tv_sec - kwq->kw_stamp;
 		if (diff < 0)
 			diff *= -1;
 		if (diff >= KSYN_CLEANUP_DEADLINE) {
@@ -1941,6 +1999,35 @@ ksyn_wait(ksyn_wait_queue_t kwq, kwq_queue_type_t kqi, uint32_t lockseq,
 	// NOT REACHED
 	panic("ksyn_wait continuation returned");
 	__builtin_unreachable();
+}
+
+static kern_return_t
+ksyn_signal_thread(ksyn_wait_queue_t kwq, kwq_queue_type_t kqi,
+		ksyn_waitq_element_t kwe, uint32_t updateval)
+{
+	kern_return_t ret;
+	struct turnstile **tstore = NULL;
+
+	if (_kwq_use_turnstile(kwq)) {
+		tstore = &kwq->kw_turnstile;
+	}
+
+	ret = pthread_kern->psynch_wait_wakeup(kwq, kwe, tstore);
+
+	if (ret != KERN_SUCCESS && ret != KERN_NOT_WAITING) {
+		panic("ksyn_signal: panic waking up thread %x\n", ret);
+	}
+
+	if (ret == KERN_SUCCESS) {
+		if (kwe->kwe_state != KWE_THREAD_INWAIT) {
+			panic("ksyn_signal: panic signaling non-waiting element");
+		}
+
+		ksyn_queue_remove_item(kwq, &kwq->kw_ksynqueues[kqi], kwe);
+		kwe->kwe_psynchretval = updateval;
+	}
+
+	return ret;
 }
 
 kern_return_t
@@ -2715,15 +2802,6 @@ ksyn_cvupdate_fixup(ksyn_wait_queue_t ckwq, uint32_t *updatebits)
 		// only fake entries are present in the queue
 		*updatebits |= PTH_RWS_CV_PBIT;
 	}
-}
-
-void
-psynch_zoneinit(void)
-{
-	kwq_zone = zinit(sizeof(struct ksyn_wait_queue),
-			8192 * sizeof(struct ksyn_wait_queue), 4096, "ksyn_wait_queue");
-	kwe_zone = zinit(sizeof(struct ksyn_waitq_element),
-			8192 * sizeof(struct ksyn_waitq_element), 4096, "ksyn_waitq_element");
 }
 
 void *

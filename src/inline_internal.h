@@ -251,7 +251,7 @@ static inline pthread_globals_t
 _pthread_globals(void)
 {
 	return os_alloc_once(OS_ALLOC_ONCE_KEY_LIBSYSTEM_PTHREAD,
-			sizeof(struct pthread_globals_s), NULL);
+			sizeof(struct pthread_globals_s), _pthread_globals_init);
 }
 
 #endif // __LIBPTHREAD_INLINE_INTERNAL_H__
