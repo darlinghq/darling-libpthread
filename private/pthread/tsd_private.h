@@ -273,6 +273,13 @@
 #define __PTK_LIBSANITIZERS_KEY0		231
 #define __PTK_LIBSANITIZERS_KEY1		232
 
+#ifdef DARLING
+/* Private libsystem_kernel transport state, beyond the keys Apple assigns. */
+#define __PTK_DARLING_RPC_RING 240
+#define BSDTHREAD_CTL_DARLING_RPC_RING_CLEANUP 0x44525250
+#define BSDTHREAD_CTL_DARLING_RPC_RING_ENABLE  0x44525251
+#endif
+
 __BEGIN_DECLS
 
 extern void *pthread_getspecific(unsigned long);
