@@ -41,7 +41,6 @@ set(pthread_common_sources
 )
 set(pthread_sources
 	${pthread_common_sources}
-	pthread_workgroup.c
 	variants/pthread_cancelable_cancel.c
 )
 

@@ -56,11 +56,32 @@ TARGETS += wq_limits
 TARGETS += add_timer_termination
 TARGETS += perf_contended_mutex_rwlock
 
-ifeq ($(PLATFORM),MacOSX)
-TARGETS += pthread_jit_write_protection
-pthread_jit_write_protection: CODE_SIGN_ENTITLEMENTS=pthread_jit_write_protection-entitlements.plist
+EXCLUDED_SOURCES := wq_cooperative
 
-OTHER_TEST_TARGETS = pthread_jit_write_with_callback
+ifeq ($(PLATFORM),MacOSX))
+	JIT_LEGACY_SUPPORTED = 1
+	JIT_CALLBACK_SUPPORTED = 1
+	JIT_ENTITLEMENT_SUFFIX = macos
+else ifeq ($(PLATFORM),iPhoneOS)
+	JIT_LEGACY_SUPPORTED = 0
+	JIT_CALLBACK_SUPPORTED = 1
+	JIT_ENTITLEMENT_SUFFIX = ios
+else
+	JIT_LEGACY_SUPPORTED = 0
+	JIT_CALLBACK_SUPPORTED = 0
+endif
+
+# rdar://121952211
+# ifeq ($(JIT_LEGACY_SUPPORTED),1)
+# TARGETS += pthread_jit_write_protection
+# pthread_jit_write_protection: CODE_SIGN_ENTITLEMENTS=pthread_jit_write_protection-entitlements.plist
+# endif
+
+ifeq ($(JIT_CALLBACK_SUPPORTED), 1)
+TARGETS += pthread_jit_write_lockdown
+pthread_jit_write_lockdown: CODE_SIGN_ENTITLEMENTS=pthread_jit_write_lockdown-entitlements.plist
+
+OTHER_TEST_TARGETS = pthread_jit_write_with_callback pthread_jit_write_freeze_callbacks
 
 pthread_jit_write_with_callback: pthread_jit_write_with_callback.c libpthreadjittest.notdylib
 	$(CC) $(DT_CFLAGS) $(OTHER_CFLAGS) $(CFLAGS) \
@@ -68,14 +89,27 @@ pthread_jit_write_with_callback: pthread_jit_write_with_callback.c libpthreadjit
 			pthread_jit_write_with_callback.c $(SYMROOT)/assets/libpthreadjittest.notdylib \
 			-rpath @executable_path/assets \
 			-o $(SYMROOT)/$@
-	env CODESIGN_ALLOCATE=$(CODESIGN_ALLOCATE) $(CODESIGN) --force --sign - --timestamp=none --entitlements pthread_jit_write_with_callback-entitlements.plist $(SYMROOT)/$@
+	env CODESIGN_ALLOCATE=$(CODESIGN_ALLOCATE) $(CODESIGN) --force --sign - --timestamp=none --entitlements pthread_jit_write_with_callback-$(JIT_ENTITLEMENT_SUFFIX)-entitlements.plist $(SYMROOT)/$@
+
+pthread_jit_write_freeze_callbacks: pthread_jit_write_freeze_callbacks.c libpthreadjittest.notdylib
+	$(CC) $(DT_CFLAGS) $(OTHER_CFLAGS) $(CFLAGS) \
+			$(DT_LDFLAGS) $(OTHER_LDFLAGS) $(LDFLAGS) \
+			pthread_jit_write_freeze_callbacks.c \
+			-o $(SYMROOT)/$@
+	env CODESIGN_ALLOCATE=$(CODESIGN_ALLOCATE) $(CODESIGN) --force --sign - --timestamp=none --entitlements pthread_jit_write_freeze_callbacks-$(JIT_ENTITLEMENT_SUFFIX)-entitlements.plist $(SYMROOT)/$@
 endif
 
 # this should be CUSTOM_TARGETS, see "Compatibility defines" in Makefile.targets
 OTHER_TARGETS := stackoverflow_crash
-ifeq ($(PLATFORM),MacOSX)
-OTHER_TARGETS += pthread_jit_write_with_callback_tool libpthreadjittest.notdylib
+OTHER_TARGETS += wq_cooperative
+
+ifeq ($(JIT_CALLBACK_SUPPORTED),1)
+OTHER_TARGETS += pthread_jit_write_with_callback_tool \
+		pthread_jit_write_freeze_callbacks_tool \
+		libpthreadjittest.notdylib
 endif
+
+BATS_PLISTS += $(SRCROOT)/com.apple.libpthread.tests.plist
 
 OTHER_LTE_INCLUDE_FILES += \
 	/usr/local/lib/libdarwintest_utils.dylib
@@ -84,7 +118,7 @@ OTHER_CFLAGS := -DDARWINTEST -Weverything \
 		-Wno-vla -Wno-bad-function-cast -Wno-missing-noreturn \
 		-Wno-missing-field-initializers -Wno-format-pedantic \
 		-Wno-gnu-folding-constant -Wno-used-but-marked-unused \
-		-Wno-padded
+		-Wno-padded -Werror=undef
 OTHER_LDFLAGS := -ldarwintest_utils
 
 #TARGETS += main_stack_legacy // Disabled by default due to linker warnings
@@ -97,6 +131,9 @@ main_stack_custom: OTHER_LDFLAGS += -Wl,-stack_size,0x124000
 main_stack_custom: OTHER_CFLAGS += -DSTACKSIZE=0x124000
 
 bsdthread_set_self: OTHER_CFLAGS += -D_DARWIN_FEATURE_CLOCK_GETTIME
+wq_cooperative: OTHER_CFLAGS += -Wno-atomic-implicit-seq-cst -Wno-reserved-id-macro -Wno-unused-function
+
+rdar_32848402: OTHER_CFLAGS += -I$(SDKROOT)/System/Library/Frameworks/System.framework/PrivateHeaders
 
 include $(DEVELOPER_DIR)/AppleInternal/Makefiles/darwintest/Makefile.targets
 
@@ -109,20 +146,39 @@ install-stackoverflow_crash: stackoverflow_crash
 	mkdir -p $(INSTALLDIR)/assets
 	@cp $(SYMROOT)/assets/stackoverflow_crash $(INSTALLDIR)/assets
 
-ifeq ($(PLATFORM),MacOSX)
+wq_cooperative: $(SRCROOT)/wq_cooperative.c
+	$(CC) $(DT_CFLAGS) $(OBJC_CFLAGS) $(OTHER_CFLAGS) $(CFLAGS) $(DT_LDFLAGS) $(OTHER_LDFLAGS) $(OBJC_LDFLAGS) $(LDFLAGS) $^ -o $(SYMROOT)/$@
+	env CODESIGN_ALLOCATE=$(CODESIGN_ALLOCATE) $(CODESIGN) --force --sign - -o library --timestamp=none $(SYMROOT)/$@
+
+install-wq_cooperative: wq_cooperative
+	mkdir -p $(INSTALLDIR)
+	@cp $(SYMROOT)/wq_cooperative $(INSTALLDIR)/wq_cooperative
+	@cp -R $(SYMROOT)/wq_cooperative.dSYM $(INSTALLDIR)/
+
+ifeq ($(JIT_CALLBACK_SUPPORTED),1)
 pthread_jit_write_with_callback_tool: helpers/pthread_jit_write_with_callback_tool.c
 	mkdir -p $(SYMROOT)/assets/
 	$(CC) -o $(SYMROOT)/assets/$@ $(CFLAGS) $(OTHER_CFLAGS) $(LDFLAGS) $(OTHER_LDFLAGS) $<
-	env CODESIGN_ALLOCATE=$(CODESIGN_ALLOCATE) $(CODESIGN) --force --sign - --timestamp=none --entitlements pthread_jit_write_with_callback-entitlements.plist $(SYMROOT)/assets/pthread_jit_write_with_callback_tool
+	env CODESIGN_ALLOCATE=$(CODESIGN_ALLOCATE) $(CODESIGN) --force --sign - --timestamp=none --entitlements pthread_jit_write_with_callback-$(JIT_ENTITLEMENT_SUFFIX)-entitlements.plist $(SYMROOT)/assets/pthread_jit_write_with_callback_tool
 
 install-pthread_jit_write_with_callback_tool: pthread_jit_write_with_callback_tool
 	mkdir -p $(INSTALLDIR)/assets
 	@cp $(SYMROOT)/assets/pthread_jit_write_with_callback_tool $(INSTALLDIR)/assets
 
+pthread_jit_write_freeze_callbacks_tool: helpers/pthread_jit_write_with_callback_tool.c
+	mkdir -p $(SYMROOT)/assets/
+	$(CC) -o $(SYMROOT)/assets/$@ $(CFLAGS) $(OTHER_CFLAGS) $(LDFLAGS) $(OTHER_LDFLAGS) $<
+	env CODESIGN_ALLOCATE=$(CODESIGN_ALLOCATE) $(CODESIGN) --force --sign - --timestamp=none --entitlements pthread_jit_write_freeze_callbacks-$(JIT_ENTITLEMENT_SUFFIX)-entitlements.plist $(SYMROOT)/assets/pthread_jit_write_freeze_callbacks_tool
+
+install-pthread_jit_write_freeze_callbacks_tool: pthread_jit_write_freeze_callbacks_tool
+	mkdir -p $(INSTALLDIR)/assets
+	@cp $(SYMROOT)/assets/pthread_jit_write_freeze_callbacks_tool $(INSTALLDIR)/assets
+
 # .notdylib to dodge verifiers :)
 libpthreadjittest.notdylib: helpers/libpthreadjittest.c
 	mkdir -p $(SYMROOT)/assets/
 	$(CC) -o $(SYMROOT)/assets/$@ -dynamiclib $(CFLAGS) $(OTHER_CFLAGS) $(LDFLAGS) $(OTHER_LDFLAGS) -install_name @rpath/libpthreadjittest.notdylib $<
+	env CODESIGN_ALLOCATE=$(CODESIGN_ALLOCATE) $(CODESIGN) --force --sign - --timestamp=none $(SYMROOT)/assets/libpthreadjittest.notdylib
 
 install-libpthreadjittest.notdylib: libpthreadjittest.notdylib
 	mkdir -p $(INSTALLDIR)/assets
