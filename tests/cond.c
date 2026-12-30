@@ -124,6 +124,93 @@ T_DECL(cond, "pthread_cond",
 	}
 }
 
+#define COND_SIGNAL_STRESS_PRODUCERS 8
+#define COND_SIGNAL_STRESS_ITERATIONS 10000
+
+struct cond_signal_stress_context {
+	pthread_cond_t cond;
+	pthread_mutex_t mutex;
+	unsigned long pending;
+	int producers_done;
+};
+
+static void *
+cond_signal_stress_producer(void *arg)
+{
+	struct cond_signal_stress_context *context = arg;
+
+	for (int i = 0; i < COND_SIGNAL_STRESS_ITERATIONS; i++) {
+		T_QUIET;
+		T_ASSERT_POSIX_ZERO(pthread_mutex_lock(&context->mutex), "lock mutex");
+		context->pending++;
+		T_QUIET;
+		T_ASSERT_POSIX_ZERO(pthread_mutex_unlock(&context->mutex), "unlock mutex");
+
+		T_QUIET;
+		T_ASSERT_POSIX_ZERO(pthread_cond_signal(&context->cond), "signal condition");
+	}
+
+	T_QUIET;
+	T_ASSERT_POSIX_ZERO(pthread_mutex_lock(&context->mutex), "lock mutex");
+	context->producers_done++;
+	T_QUIET;
+	T_ASSERT_POSIX_ZERO(pthread_mutex_unlock(&context->mutex), "unlock mutex");
+	T_QUIET;
+	T_ASSERT_POSIX_ZERO(pthread_cond_broadcast(&context->cond), "broadcast condition");
+
+	return NULL;
+}
+
+static void *
+cond_signal_stress_consumer(void *arg)
+{
+	struct cond_signal_stress_context *context = arg;
+
+	for (;;) {
+		T_QUIET;
+		T_ASSERT_POSIX_ZERO(pthread_mutex_lock(&context->mutex), "lock mutex");
+		while (context->pending == 0 &&
+				context->producers_done < COND_SIGNAL_STRESS_PRODUCERS) {
+			T_QUIET;
+			T_ASSERT_POSIX_ZERO(pthread_cond_wait(&context->cond, &context->mutex),
+					"wait for pending work");
+		}
+		if (context->pending == 0) {
+			T_QUIET;
+			T_ASSERT_POSIX_ZERO(pthread_mutex_unlock(&context->mutex), "unlock mutex");
+			break;
+		}
+		context->pending--;
+		T_QUIET;
+		T_ASSERT_POSIX_ZERO(pthread_mutex_unlock(&context->mutex), "unlock mutex");
+	}
+
+	return NULL;
+}
+
+T_DECL(cond_signal_concurrent, "condition signal succeeds with concurrent signalers",
+		T_META_ALL_VALID_ARCHS(YES), T_META_TIMEOUT(120), T_META_CHECK_LEAKS(NO))
+{
+	struct cond_signal_stress_context context = {
+		.cond = PTHREAD_COND_INITIALIZER,
+		.mutex = PTHREAD_MUTEX_INITIALIZER,
+	};
+	pthread_t producers[COND_SIGNAL_STRESS_PRODUCERS];
+	pthread_t consumer;
+
+	T_ASSERT_POSIX_ZERO(pthread_create(&consumer, NULL, cond_signal_stress_consumer, &context),
+			"create consumer");
+	for (int i = 0; i < COND_SIGNAL_STRESS_PRODUCERS; i++) {
+		T_ASSERT_POSIX_ZERO(pthread_create(&producers[i], NULL, cond_signal_stress_producer,
+				&context), "create producer");
+	}
+
+	for (int i = 0; i < COND_SIGNAL_STRESS_PRODUCERS; i++) {
+		T_ASSERT_POSIX_ZERO(pthread_join(producers[i], NULL), "join producer");
+	}
+	T_ASSERT_POSIX_ZERO(pthread_join(consumer, NULL), "join consumer");
+}
+
 #pragma mark invalid concurrent mutex use
 
 // XXX ulock-based condvars don't detect concurrent waiting for now
