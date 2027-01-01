@@ -377,7 +377,6 @@ _pthread_psynch_cond_signal(pthread_cond_t *cond, bool broadcast,
 	volatile uint32_t *c_lseqcnt, *c_useqcnt, *c_sseqcnt;
 
 	int retry_count = 0, uretry_count = 0;
-	int ucountreset = 0;
 
 	COND_GETSEQ_ADDR(cond, &c_lsseqaddr, &c_lseqcnt, &c_useqcnt, &c_sseqcnt);
 
@@ -433,16 +432,12 @@ _pthread_psynch_cond_signal(pthread_cond_t *cond, bool broadcast,
 			uretry_count++;
 			if (uretry_count > 8192) {
 				/*
-				 * U value if not used for a while can go out of sync
-				 * set this to S value and try one more time.
+				 * A stale U value can be reset to S. Keep retrying this
+				 * recovery if the counters remain inconsistent.
 				 */
-				if (ucountreset != 0) {
-					return EAGAIN;
-				} else if (os_atomic_cmpxchg(c_useqcnt, ucntval, (scntval & PTHRW_COUNT_MASK), seq_cst)) {
-					/* now the U is reset to S value */
-					ucountreset = 1;
-					uretry_count = 0;
-				}
+				(void)os_atomic_cmpxchg(c_useqcnt, ucntval,
+						(scntval & PTHRW_COUNT_MASK), seq_cst);
+				uretry_count = 0;
 			}
 			sched_yield();
 			retry = true;
